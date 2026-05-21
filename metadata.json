@@ -1,0 +1,6 @@
+{
+  "name": "Apotek Order Pro",
+  "description": "Aplikasi pemesanan apotek modern dengan dukungan import database Excel dan CSV.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
