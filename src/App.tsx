@@ -17,7 +17,9 @@ import {
   Sparkles,
   Zap,
   Eye,
-  EyeOff
+  EyeOff,
+  X,
+  XCircle
 } from "lucide-react";
 import * as XLSX from "xlsx";
 import { motion, AnimatePresence } from "motion/react";
@@ -29,6 +31,31 @@ const NOISE_WORDS = new Set([
   "fls", "flks", "btl", "btls", "box", "dus", "pcs", "bks", "pkt", "strip", "sch", "sachet", "amp", "ampul", "vial", "pot", "tube", "gr", "mg", "ml", "mcg", "iu", "unit", "x",
   "berdasar", "sesuai", "dengan", "nomor", "no", "tgl", "tanggal"
 ]);
+
+const toTitleCase = (str: string): string => {
+  if (!str) return "";
+  return str
+    .toLowerCase()
+    .split(/\s+/)
+    .map((word) => {
+      if (word.length === 0) return "";
+      return word.charAt(0).toUpperCase() + word.slice(1);
+    })
+    .join(" ");
+};
+
+const getRomanMonth = (month: number): string => {
+  const roman = ["i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x", "xi", "xii"];
+  return roman[month] || "i";
+};
+
+const getFormattedSpNumber = (num: number): string => {
+  const now = new Date();
+  const padNum = String(num).padStart(4, "0");
+  const monthRoman = getRomanMonth(now.getMonth());
+  const yearTwoDigits = String(now.getFullYear()).slice(-2);
+  return `${padNum}/${monthRoman}/${yearTwoDigits}`;
+};
 
 const PHARMA_MAP: Record<string, string> = {
   // Common Abbreviations & Mappings
@@ -212,9 +239,34 @@ const charSimilarity = (s1: string, s2: string): number => {
   return (2.0 * intersect) / (b1.size + b2.size);
 };
 
+const preprocessText = (s: string): string => {
+  if (!s) return "";
+  let processed = s.toLowerCase();
+
+  // 1. Consider and standardize dosage variations (e.g., '500mg' -> '500 mg', '500mcg' -> '500 mcg')
+  // Match digits (decimals, fractions, integers) followed by common units and place a space in between
+  processed = processed
+    .replace(/(\d+(?:[.,/]\d+)?)\s*(mg|g|ml|mcg|iu|gr|ug|tablet|cap|kapsul|amp|vial|pcs|strip|box|dus|btl|botol|sachet|sch|puyer|supp)\b/gi, "$1 $2")
+    .replace(/(\d+)\s*x\s*/gi, "$1 x ");
+
+  // 2. Leverage PHARMA_MAP for abbreviations before spelling similarity is calculated.
+  // Split by word/non-word boundaries, translate known abbreviations and brands to generics, and rebuild.
+  const tokens = processed.split(/([^a-z0-9_]+)/i);
+  const mappedTokens = tokens.map(token => {
+    const lowerToken = token.toLowerCase();
+    if (/^[a-z]+$/i.test(lowerToken) && PHARMA_MAP[lowerToken]) {
+      return PHARMA_MAP[lowerToken];
+    }
+    return token;
+  });
+
+  return mappedTokens.join("").replace(/\s+/g, " ").trim();
+};
+
 export default function App() {
   const [db, setDb] = useState<DbItem[]>([]);
   const [apotekName, setApotekName] = useState("");
+  const [spNumber, setSpNumber] = useState<number>(21);
   const [pastedOrder, setPastedOrder] = useState("");
   const [items, setItems] = useState<OrderItem[]>([]);
   const [outputText, setOutputText] = useState("");
@@ -222,11 +274,83 @@ export default function App() {
   const [lastSaved, setLastSaved] = useState<Date | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [isAiProcessing, setIsAiProcessing] = useState(false);
+  const [processingProgress, setProcessingProgress] = useState(0);
   const [aiError, setAiError] = useState<string | null>(null);
   const [geminiApiKey, setGeminiApiKey] = useState("");
   const [showApiKey, setShowApiKey] = useState(false);
   const [matchingMode, setMatchingMode] = useState<"ai" | "offline">("ai");
   const [learnedMatches, setLearnedMatches] = useState<Record<string, string>>({});
+  const [toast, setToast] = useState<{ message: string; type: "success" | "error" | "info" } | null>(null);
+  const toastTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+
+  const showToast = useCallback((message: string, type: "success" | "error" | "info" = "info") => {
+    if (toastTimeoutRef.current) {
+      clearTimeout(toastTimeoutRef.current);
+    }
+    setToast({ message, type });
+    toastTimeoutRef.current = setTimeout(() => {
+      setToast(null);
+    }, 4000);
+  }, []);
+
+  const parseOrderLine = useCallback((text: string): { qty: string; unit: string; name: string } => {
+    const rawText = text.trim();
+    const UNITS = "tablet|kapsul|sachet|lusin|botol|ampul|kotak|strip|vial|caps|unit|pack|flks|tube|pck|sch|fls|tub|btl|lsn|pcs|box|tab|cap|bx|tb";
+    const QTY_PATTERN = "(\\d+(?:\\s*[+]\\s*\\d+)*(?:[.,/]\\d+)?)";
+    const DOSAGE_LOOKAHEAD = "(?!\\s*(?:mg|g|ml|mcg|gr|ug|%|iu|pct)\\b)";
+
+    let name = rawText;
+    let qty = "1";
+    let unit = "";
+
+    const startRegex = new RegExp(`^${QTY_PATTERN}${DOSAGE_LOOKAHEAD}\\s*(${UNITS})?\\b\\s*(.*)$`, "i");
+    const startMatch = rawText.match(startRegex);
+
+    if (startMatch) {
+      qty = startMatch[1].trim();
+      unit = startMatch[2] || "";
+      name = startMatch[3].trim();
+    } else {
+      const endRegex = new RegExp(`^(.*?)\\s+${QTY_PATTERN}${DOSAGE_LOOKAHEAD}\\s*(${UNITS})?\\b$`, "i");
+      const endMatch = rawText.match(endRegex);
+      if (endMatch) {
+        name = endMatch[1].trim();
+        qty = endMatch[2].trim();
+        unit = endMatch[3] || "";
+      }
+    }
+
+    name = name.replace(/^\s*[x*]\s*/i, "").replace(/\s*[x*]\s*$/i, "").trim();
+    return { qty, unit, name };
+  }, []);
+
+  const isLearnedMatch = useCallback((text: string, matchedName: string): boolean => {
+    if (!text || !matchedName) return false;
+    
+    // 1. Exact raw key match
+    if (learnedMatches[text] === matchedName) return true;
+    
+    // 2. Exact lowercase match
+    const lowerText = text.trim().toLowerCase();
+    for (const [key, val] of Object.entries(learnedMatches)) {
+      if (val === matchedName && key.trim().toLowerCase() === lowerText) {
+        return true;
+      }
+    }
+    
+    // 3. Parsed name match
+    const parsedTextName = parseOrderLine(text).name.trim().toLowerCase();
+    for (const [key, val] of Object.entries(learnedMatches)) {
+      if (val === matchedName) {
+        const parsedKeyName = parseOrderLine(key).name.trim().toLowerCase();
+        if (parsedKeyName === parsedTextName || parsedKeyName === lowerText) {
+          return true;
+        }
+      }
+    }
+    
+    return false;
+  }, [learnedMatches, parseOrderLine]);
 
   // Intelligent Term Weighting (TF-IDF Lite)
   // Calculates how "unique" a word is across your database
@@ -245,10 +369,10 @@ export default function App() {
 
   const calculateMatchScore = useCallback((query: string, item: DbItem): number => {
     // 0. Learned Memory (Top Priority)
-    if (learnedMatches[query] === item.nama) return 10000;
+    if (isLearnedMatch(query, item.nama)) return 10000;
 
-    const queryLower = query.toLowerCase();
-    const itemLower = item.nama.toLowerCase();
+    const queryLower = preprocessText(query);
+    const itemLower = preprocessText(item.nama);
     
     // Normalize for similarity check
     const qNorm = queryLower.replace(/[^a-z0-9]/g, "");
@@ -258,8 +382,45 @@ export default function App() {
     const baseSim = charSimilarity(qNorm, iNorm);
     let score = baseSim * 1200; // Boost base similarity importance
 
+    // Raw token match bonus (to prioritize original brand names if multiple map to the same generic brand)
+    const rawQueryTokens = tokenize(query.toLowerCase()).filter(t => !NOISE_WORDS.has(t));
+    const rawItemTokens = tokenize(item.nama.toLowerCase()).filter(t => !NOISE_WORDS.has(t));
+    
+    let rawMatchBonus = 0;
+    const matchedItemIndices = new Set<number>();
+    
+    for (const qT of rawQueryTokens) {
+      let bestBonusForToken = 0;
+      let matchedIdx = -1;
+      
+      for (let i = 0; i < rawItemTokens.length; i++) {
+        if (matchedItemIndices.has(i)) continue;
+        const itT = rawItemTokens[i];
+        
+        let tokenBonus = 0;
+        if (qT === itT) {
+          tokenBonus = 800;
+        } else if (qT.startsWith(itT) || itT.startsWith(qT)) {
+          tokenBonus = 400;
+        } else if (qT.length > 3 && itT.length > 3 && charSimilarity(qT, itT) > 0.7) {
+          tokenBonus = 300;
+        }
+        
+        if (tokenBonus > bestBonusForToken) {
+          bestBonusForToken = tokenBonus;
+          matchedIdx = i;
+        }
+      }
+      
+      if (matchedIdx !== -1) {
+        rawMatchBonus += bestBonusForToken;
+        matchedItemIndices.add(matchedIdx);
+      }
+    }
+    score += rawMatchBonus;
+
     // Tokens for deeper analysis
-    const queryTokensRaw = tokenize(query);
+    const queryTokensRaw = tokenize(queryLower);
     const itemTokensRaw = tokenize(itemLower);
     const itemTokens = itemTokensRaw.map(normalizeToken);
     
@@ -343,7 +504,7 @@ export default function App() {
     }
 
     return score;
-  }, [learnedMatches, termFreqMap]);
+  }, [isLearnedMatch, termFreqMap]);
 
 
   // Persistence: Load session from local storage on mount
@@ -355,8 +516,10 @@ export default function App() {
     const savedApiKey = localStorage.getItem("gemini_api_key");
     const savedMode = localStorage.getItem("matching_mode");
     const savedLearned = localStorage.getItem("learned_matches");
+    const savedSpNumber = localStorage.getItem("sp_number");
 
     if (savedName) setApotekName(savedName);
+    if (savedSpNumber) setSpNumber(parseInt(savedSpNumber, 10));
     if (savedOrder) setPastedOrder(savedOrder);
     if (savedApiKey) setGeminiApiKey(savedApiKey);
     if (savedMode === "ai" || savedMode === "offline") setMatchingMode(savedMode);
@@ -393,6 +556,7 @@ export default function App() {
       localStorage.setItem("gemini_api_key", geminiApiKey);
       localStorage.setItem("matching_mode", matchingMode);
       localStorage.setItem("learned_matches", JSON.stringify(learnedMatches));
+      localStorage.setItem("sp_number", String(spNumber));
       setLastSaved(new Date());
       
       // Artificial delay for UI feedback
@@ -402,7 +566,7 @@ export default function App() {
     const timer = setTimeout(save, 2000); // Save after 2 seconds of inactivity
 
     return () => clearTimeout(timer);
-  }, [apotekName, pastedOrder, items, geminiApiKey, matchingMode, learnedMatches]);
+  }, [apotekName, pastedOrder, items, geminiApiKey, matchingMode, learnedMatches, spNumber]);
 
   // Periodic Backup: Every 30 seconds
   useEffect(() => {
@@ -413,11 +577,12 @@ export default function App() {
       localStorage.setItem("gemini_api_key", geminiApiKey);
       localStorage.setItem("matching_mode", matchingMode);
       localStorage.setItem("learned_matches", JSON.stringify(learnedMatches));
+      localStorage.setItem("sp_number", String(spNumber));
       setLastSaved(new Date());
     }, 30000);
 
     return () => clearInterval(interval);
-  }, [apotekName, pastedOrder, items, geminiApiKey, matchingMode, learnedMatches]);
+  }, [apotekName, pastedOrder, items, geminiApiKey, matchingMode, learnedMatches, spNumber]);
 
   // Persistence: Fuse setup
   const fuse = useMemo(() => {
@@ -463,17 +628,20 @@ export default function App() {
   }, [db, fuse]);
 
   const handleLocalMatch = (id: string, text: string) => {
-    const match = autoMatchHeuristic(text);
+    const { qty, unit, name } = parseOrderLine(text);
+    const match = autoMatchHeuristic(name);
     if (match) {
-      updateItem(id, { matchedItem: match, unit: match.satuan });
+      updateItem(id, { matchedItem: match, unit: unit || match.satuan || "", quantity: qty });
+      showToast(`Cocok: ${match.nama} (Jumlah: ${qty} ${unit || match.satuan || ""})`, "success");
     } else {
       // If direct heuristic fails, try a slightly deeper search similar to getCandidates
-      const candidates = getCandidates(text, 1);
+      const candidates = getCandidates(name, 1);
       if (candidates.length > 0) {
         const bestCandidate = candidates[0];
-        updateItem(id, { matchedItem: bestCandidate, unit: bestCandidate.satuan });
+        updateItem(id, { matchedItem: bestCandidate, unit: unit || bestCandidate.satuan || "", quantity: qty });
+        showToast(`Cocok fuzzy: ${bestCandidate.nama} (Jumlah: ${qty} ${unit || bestCandidate.satuan || ""})`, "success");
       } else {
-        alert("Tidak ditemukan produk yang cocok untuk: " + text);
+        showToast("Tidak ditemukan produk yang cocok untuk: " + name, "error");
       }
     }
   };
@@ -539,6 +707,13 @@ export default function App() {
   const autoMatchHeuristic = useCallback((text: string): DbItem | null => {
     if (!text || db.length === 0) return null;
     
+    // Check learned memory first (absolute priority)
+    for (const item of db) {
+      if (isLearnedMatch(text, item.nama)) {
+        return item;
+      }
+    }
+
     let bestMatch: DbItem | null = null;
     let maxScore = -Infinity;
 
@@ -552,23 +727,64 @@ export default function App() {
 
     // Match threshold set to 300 (representing 30% of the base 1000-point scale)
     return (maxScore >= 300) ? bestMatch : null;
-  }, [db, calculateMatchScore]);
+  }, [db, calculateMatchScore, isLearnedMatch]);
+
+  const runOfflineMatching = async (lines: string[]) => {
+    setProcessingProgress(0);
+    const fallbackItems: OrderItem[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const text = line.trim();
+      const { qty, unit, name } = parseOrderLine(text);
+      const matchHeuristic = autoMatchHeuristic(name);
+
+      fallbackItems.push({
+        id: Math.random().toString(36).substr(2, 9),
+        originalText: text,
+        matchedItem: matchHeuristic,
+        quantity: qty,
+        unit: unit || matchHeuristic?.satuan || ""
+      });
+
+      const progress = Math.round(((i + 1) / lines.length) * 100);
+      setProcessingProgress(progress);
+      
+      // Yield to show smooth UI/progress bar increments
+      await new Promise(resolve => setTimeout(resolve, 40));
+    }
+    setItems(fallbackItems);
+  };
 
   const processOrder = async () => {
     if (!pastedOrder.trim()) return;
     setIsAiProcessing(true);
     setAiError(null);
+    setProcessingProgress(0);
 
     const lines = pastedOrder.split("\n").filter(l => l.trim());
     
     // Explicit selection of heuristic matching if mode is offline
     if (matchingMode === "offline") {
-      runOfflineMatching(lines);
+      await runOfflineMatching(lines);
       setIsAiProcessing(false);
       return;
     }
 
+    let progressInterval: NodeJS.Timeout | null = null;
+
     try {
+      // Simulate AI progress smoothly
+      progressInterval = setInterval(() => {
+        setProcessingProgress(prev => {
+          if (prev >= 95) {
+            if (progressInterval) clearInterval(progressInterval);
+            return 95;
+          }
+          const increment = prev < 40 ? 10 : prev < 70 ? 5 : prev < 90 ? 2 : 1;
+          return Math.min(95, prev + increment);
+        });
+      }, 150);
+
       // Send a representative subset of the database to save on tokens
       // But for small databases (e.g. < 1000), we can send just the names and IDs
       const databaseSubset = db.map(item => ({ nama: item.nama, satuan: item.satuan }));
@@ -590,6 +806,13 @@ export default function App() {
 
       const aiResults = await response.json();
 
+      if (progressInterval) {
+        clearInterval(progressInterval);
+        progressInterval = null;
+      }
+      setProcessingProgress(100);
+      await new Promise(resolve => setTimeout(resolve, 200));
+
       const learningBatch: Record<string, string> = {};
       const newItems: OrderItem[] = aiResults.map((res: any) => {
         const matchedItem = db.find(it => it.nama === res.matchedItemName) || null;
@@ -610,70 +833,44 @@ export default function App() {
       }
       setItems(newItems);
     } catch (err: any) {
+      if (progressInterval) {
+        clearInterval(progressInterval);
+      }
       console.error("AI Matching Error:", err);
       setAiError(err.message);
-      runOfflineMatching(lines);
+      await runOfflineMatching(lines);
     } finally {
       setIsAiProcessing(false);
     }
   };
 
-  const runOfflineMatching = (lines: string[]) => {
-    const fallbackItems: OrderItem[] = lines.map(line => {
-      const text = line.trim();
-      const UNITS = "box|kotak|lsn|lusin|btl|botol|strip|tab|tablet|caps|kapsul|pcs|unit|tube|vial|ampul|fls|flks|sachet|sch|pck|pack";
-      const QTY_PATTERN = "(\\d+(?:[.,/]\\d+)?)";
-
-      let name = text;
-      let qty = "1";
-      let unit = "";
-
-      const startRegex = new RegExp(`^${QTY_PATTERN}\\s*(${UNITS})?\\s+(.*)$`, "i");
-      const startMatch = text.match(startRegex);
-
-      if (startMatch) {
-        qty = startMatch[1];
-        unit = startMatch[2] || "";
-        name = startMatch[3].trim();
-      } else {
-        const endRegex = new RegExp(`^(.*?)\\s+${QTY_PATTERN}\\s*(${UNITS})?$`, "i");
-        const endMatch = text.match(endRegex);
-        if (endMatch) {
-          name = endMatch[1].trim();
-          qty = endMatch[2];
-          unit = endMatch[3] || "";
-        }
-      }
-
-      name = name.replace(/\s+x\s*$/i, "").trim();
-      const matchHeuristic = autoMatchHeuristic(name);
-
-      return {
-        id: Math.random().toString(36).substr(2, 9),
-        originalText: text,
-        matchedItem: matchHeuristic,
-        quantity: qty,
-        unit: unit || matchHeuristic?.satuan || ""
-      };
-    });
-    setItems(fallbackItems);
-  };
-
   const generateOutput = () => {
-    let text = `${apotekName}\n\n`;
-    items.forEach((item, index) => {
-      const name = item.matchedItem?.nama || item.originalText;
+    const titleCasedApotek = toTitleCase(apotekName);
+    const formattedSp = getFormattedSpNumber(spNumber);
+    let text = `${titleCasedApotek}\nNomor SP : ${formattedSp}\n\n`;
+    items.forEach((item) => {
+      const name = toTitleCase(item.matchedItem?.nama || item.originalText);
       const qtyStr = item.quantity ? String(item.quantity).trim() : "";
-      const unitStr = item.unit ? String(item.unit).trim() : "";
+      const unitStr = item.unit ? toTitleCase(String(item.unit).trim()) : "";
       const prefix = [qtyStr, unitStr].filter(Boolean).join(" ");
-      text += `${index + 1}. ${prefix ? prefix + " " : ""}${name}\n`;
+      text += `${prefix ? prefix + " => " : ""}${name}\n`;
     });
     setOutputText(text);
+
+    // Auto-increment SP number automatically for the next generation
+    setSpNumber(prev => {
+      const nextNum = prev + 1;
+      localStorage.setItem("sp_number", String(nextNum));
+      return nextNum;
+    });
+
+    showToast(`Berhasil generate hasil akhir, SP ${formattedSp}!`, "success");
   };
 
   const copyToClipboard = () => {
     navigator.clipboard.writeText(outputText);
     setIsCopied(true);
+    showToast("Hasil order telah disalin ke clipboard!", "success");
     setTimeout(() => setIsCopied(false), 2000);
   };
 
@@ -681,14 +878,19 @@ export default function App() {
     setItems(prev => {
       const updated = prev.map(item => item.id === id ? { ...item, ...updates } : item);
       
-      // Learning: If a matchedItem was manually updated, learn the association
-      if (updates.matchedItem) {
+      // Learning: If a matchedItem was manually updated or cleared, update the association
+      if (updates.hasOwnProperty("matchedItem")) {
         const item = prev.find(it => it.id === id);
         if (item && item.originalText) {
-          setLearnedMatches(curr => ({
-            ...curr,
-            [item.originalText]: updates.matchedItem?.nama || ""
-          }));
+          setLearnedMatches(curr => {
+            const nextMatches = { ...curr };
+            if (updates.matchedItem) {
+              nextMatches[item.originalText] = updates.matchedItem.nama;
+            } else {
+              delete nextMatches[item.originalText];
+            }
+            return nextMatches;
+          });
         }
       }
       
@@ -710,11 +912,11 @@ export default function App() {
               <FileSpreadsheet size={22} />
             </div>
             <div>
-              <h1 className="text-base font-bold tracking-tight text-slate-900 leading-none">Order Apotek Pro</h1>
+              <h1 className="text-xs font-bold tracking-tight text-slate-900 leading-none">Order Apotek Pro</h1>
               <div className="flex items-center gap-2 mt-1">
-                <p className="text-[9px] text-slate-400 font-bold uppercase tracking-wider">Ultimate Control Panel</p>
+                <p className="text-[8px] text-slate-400 font-bold uppercase tracking-wider">Ultimate Control Panel</p>
                 {lastSaved && (
-                  <span className="flex items-center gap-1 text-[8px] text-emerald-500 font-bold uppercase tracking-tighter">
+                  <span className="flex items-center gap-1 text-[7px] text-emerald-500 font-bold uppercase tracking-tighter">
                     <span className={cn("w-1 h-1 rounded-full bg-emerald-500", isSaving && "animate-ping")} />
                     {isSaving ? "Saving..." : `Saved ${lastSaved.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`}
                   </span>
@@ -723,7 +925,7 @@ export default function App() {
             </div>
           </div>
           <div className="flex items-center gap-4">
-             <div className="hidden sm:flex items-center gap-2 px-2 py-1 bg-slate-100 rounded-full text-slate-500 text-[9px] font-bold uppercase tracking-wider">
+             <div className="hidden sm:flex items-center gap-2 px-2 py-1 bg-slate-100 rounded-full text-slate-500 text-[8px] font-bold uppercase tracking-wider">
                 <Database size={10} className="text-brand" />
                 {db.length} Master Items
              </div>
@@ -739,7 +941,7 @@ export default function App() {
             {/* Database Card */}
             <div className="bg-white p-4 rounded-xl shadow-sm border border-slate-200">
               <div className="flex items-center justify-between mb-3">
-                <div className="flex items-center gap-2 text-slate-800 font-bold text-xs">
+                <div className="flex items-center gap-2 text-slate-800 font-bold text-[10px]">
                   <Database size={14} className="text-brand" />
                   <span>Database Master</span>
                 </div>
@@ -756,7 +958,7 @@ export default function App() {
               <label className="flex flex-col items-center justify-center w-full h-20 border-2 border-dashed border-slate-100 rounded-xl cursor-pointer hover:border-brand hover:bg-slate-50 transition-all group relative overflow-hidden">
                 <div className="flex flex-col items-center justify-center text-center px-4">
                   <Upload size={16} className="text-slate-400 group-hover:text-brand mb-1 transition-colors" />
-                  <p className="text-[10px] text-slate-500 font-bold uppercase tracking-tight">Upload Excel/CSV</p>
+                  <p className="text-[9px] text-slate-500 font-bold uppercase tracking-tight">Upload Excel/CSV</p>
                 </div>
                 <input type="file" className="hidden" accept=".csv, .xlsx, .xls" onChange={handleFileUpload} />
               </label>
@@ -767,8 +969,8 @@ export default function App() {
                     <CheckCircle2 size={16} />
                   </div>
                   <div>
-                    <p className="text-[10px] font-bold text-emerald-800 leading-none">Database Siap</p>
-                    <p className="text-[8px] text-emerald-600 mt-1 uppercase font-semibold">{db.length} Produk Terdata</p>
+                    <p className="text-[9px] font-bold text-emerald-800 leading-none">Database Siap</p>
+                    <p className="text-[7px] text-emerald-600 mt-1 uppercase font-semibold">{db.length} Produk Terdata</p>
                   </div>
                 </div>
               )}
@@ -777,12 +979,12 @@ export default function App() {
             {/* Matching Engine Card */}
             <div className="bg-white p-4 rounded-xl shadow-sm border border-slate-200">
               <div className="flex items-center justify-between mb-3">
-                <div className="flex items-center gap-2 text-slate-800 font-bold text-xs">
+                <div className="flex items-center gap-2 text-slate-800 font-bold text-[10px]">
                   <RefreshCw size={14} className="text-brand" />
                   <span>Matching Engine</span>
                 </div>
                 {Object.keys(learnedMatches).length > 0 && (
-                  <div className="flex items-center gap-1 bg-purple-50 px-2 py-1 rounded-full text-[9px] font-bold text-purple-600 border border-purple-100">
+                  <div className="flex items-center gap-1 bg-purple-50 px-2 py-1 rounded-full text-[8px] font-bold text-purple-600 border border-purple-100">
                     <Brain size={10} />
                     <span>{Object.keys(learnedMatches).length} Learned</span>
                   </div>
@@ -792,7 +994,7 @@ export default function App() {
                 <button 
                   onClick={() => setMatchingMode("ai")}
                   className={cn(
-                    "flex-1 flex items-center justify-center gap-2 py-2 rounded-lg text-[10px] font-bold transition-all",
+                    "flex-1 flex items-center justify-center gap-2 py-2 rounded-lg text-[9px] font-bold transition-all",
                     matchingMode === "ai" 
                       ? "bg-white text-slate-900 shadow-sm border border-slate-100" 
                       : "text-slate-400 hover:text-slate-600"
@@ -804,7 +1006,7 @@ export default function App() {
                 <button 
                   onClick={() => setMatchingMode("offline")}
                   className={cn(
-                    "flex-1 flex items-center justify-center gap-2 py-2 rounded-lg text-[10px] font-bold transition-all",
+                    "flex-1 flex items-center justify-center gap-2 py-2 rounded-lg text-[9px] font-bold transition-all",
                     matchingMode === "offline" 
                       ? "bg-white text-slate-900 shadow-sm border border-slate-100" 
                       : "text-slate-400 hover:text-slate-600"
@@ -822,23 +1024,23 @@ export default function App() {
                       setLearnedMatches({});
                     }
                   }}
-                  className="mt-3 w-full py-1.5 text-[9px] font-bold text-slate-400 hover:text-red-500 bg-slate-50 rounded-lg hover:bg-red-50 transition-colors border border-transparent hover:border-red-100"
+                  className="mt-3 w-full py-1.5 text-[8px] font-bold text-slate-400 hover:text-red-500 bg-slate-50 rounded-lg hover:bg-red-50 transition-colors border border-transparent hover:border-red-100"
                 >
                   Reset Memori 🧠
                 </button>
               )}
 
-              <p className="text-[8px] text-slate-400 font-medium mt-2 leading-tight">
+              <p className="text-[7.5px] text-slate-400 font-medium mt-2 leading-tight">
                 {matchingMode === "ai" 
-                  ? "Menggunakan kecerdasan buatan untuk hasil yang lebih akurat dan fleksibel." 
-                  : "Menggunakan algoritma internal + pola yang telah dipelajari."}
+                   ? "Menggunakan kecerdasan buatan untuk hasil yang lebih akurat dan fleksibel." 
+                   : "Menggunakan algoritma internal + pola yang telah dipelajari."}
               </p>
             </div>
 
             {/* AI Settings Card */}
             <div className="bg-white p-4 rounded-xl shadow-sm border border-slate-200">
               <div className="flex items-center justify-between mb-3">
-                <div className="flex items-center gap-2 text-slate-800 font-bold text-xs">
+                <div className="flex items-center gap-2 text-slate-800 font-bold text-[10px]">
                   <Zap size={14} className="text-amber-500 fill-amber-500" />
                   <span>AI Configuration</span>
                 </div>
@@ -850,7 +1052,7 @@ export default function App() {
                     placeholder="AI API Key (Gemini/OpenAI)..."
                     value={geminiApiKey}
                     onChange={e => setGeminiApiKey(e.target.value)}
-                    className="w-full px-3 py-2 bg-slate-50 border border-slate-100 rounded-lg focus:ring-4 focus:ring-brand/5 focus:border-brand outline-none transition-all placeholder:text-slate-300 font-bold text-[10px]"
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-100 rounded-lg focus:ring-4 focus:ring-brand/5 focus:border-brand outline-none transition-all placeholder:text-slate-300 font-bold text-[9px]"
                   />
                   <button 
                     onClick={() => setShowApiKey(!showApiKey)}
@@ -859,7 +1061,7 @@ export default function App() {
                     {showApiKey ? <EyeOff size={12} /> : <Eye size={12} />}
                   </button>
                 </div>
-                <p className="text-[8px] text-slate-400 font-medium leading-tight">
+                <p className="text-[7px] text-slate-400 font-medium leading-tight">
                   Biarkan kosong untuk menggunakan kunci default sistem jika tersedia.
                 </p>
               </div>
@@ -867,18 +1069,18 @@ export default function App() {
 
             {/* Stats Card */}
             <div className="bg-white p-4 rounded-xl shadow-sm border border-slate-200">
-                <div className="flex items-center gap-2 text-slate-800 font-bold text-xs mb-3">
+                <div className="flex items-center gap-2 text-slate-800 font-bold text-[10px] mb-3">
                   <AlertCircle size={14} className="text-brand" />
                   <span>Status Order</span>
                 </div>
                 <div className="grid grid-cols-2 gap-2">
                   <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-100">
-                    <p className="text-[8px] text-slate-400 font-bold uppercase">Total</p>
-                    <p className="text-lg font-bold text-slate-800">{items.length}</p>
+                    <p className="text-[7.5px] text-slate-400 font-bold uppercase">Total</p>
+                    <p className="text-base font-bold text-slate-800">{items.length}</p>
                   </div>
                   <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-100">
-                    <p className="text-[8px] text-slate-400 font-bold uppercase">Match</p>
-                    <p className="text-lg font-bold text-emerald-600">
+                    <p className="text-[7.5px] text-slate-400 font-bold uppercase">Match</p>
+                    <p className="text-base font-bold text-emerald-600">
                       {items.filter(it => it.matchedItem).length}
                     </p>
                   </div>
@@ -889,28 +1091,69 @@ export default function App() {
           {/* Input Section */}
           <div className="lg:col-span-2 bg-white p-5 rounded-2xl shadow-sm border border-slate-200">
             <div className="flex items-center justify-between mb-3">
-              <div className="flex items-center gap-2 text-slate-800 font-bold text-xs">
+              <div className="flex items-center gap-2 text-slate-800 font-bold text-[10px]">
                 <Clipboard size={14} className="text-brand" />
                 <span>Input Order Manual</span>
               </div>
             </div>
             <div className="space-y-3">
-              <input 
-                type="text" 
-                placeholder="Nama Apotek / Client..."
-                value={apotekName}
-                onChange={e => setApotekName(e.target.value)}
-                className="w-full px-3 py-2.5 bg-slate-50 border border-slate-100 rounded-xl focus:ring-4 focus:ring-brand/5 focus:border-brand outline-none transition-all placeholder:text-slate-300 font-bold text-xs"
-              />
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="sm:col-span-2">
+                  <span className="block text-[8px] font-bold text-slate-400 uppercase tracking-widest mb-1 ml-1">Nama Apotek / Client</span>
+                  <input 
+                    type="text" 
+                    placeholder="Nama Apotek / Client..."
+                    value={apotekName}
+                    onChange={e => setApotekName(e.target.value)}
+                    className="w-full px-3 py-2 bg-slate-50 border border-slate-100 rounded-xl focus:ring-4 focus:ring-brand/5 focus:border-brand outline-none transition-all placeholder:text-slate-300 font-bold text-[10px]"
+                  />
+                </div>
+                <div className="sm:col-span-1">
+                  <span className="block text-[8px] font-bold text-slate-400 uppercase tracking-widest mb-1 ml-1">Nomor SP</span>
+                  <div className="flex items-center justify-between bg-slate-50 border border-slate-100 rounded-xl px-2 py-2 select-none h-[34px]">
+                    <span className="text-[8px] font-black text-slate-400 uppercase tracking-tight ml-1">No:</span>
+                    <div className="flex items-center gap-1.5 mr-1">
+                      <button
+                        type="button"
+                        onClick={() => setSpNumber(prev => Math.max(1, prev - 1))}
+                        className="w-4 h-4 rounded-full bg-white border border-slate-200 text-slate-600 hover:bg-slate-100 active:scale-95 flex items-center justify-center font-bold text-[8px] shadow-sm transition-all"
+                        title="Kurangi nomor SP"
+                      >
+                        -
+                      </button>
+                      <input 
+                        type="number" 
+                        min="1"
+                        value={spNumber}
+                        onChange={e => setSpNumber(Math.max(1, parseInt(e.target.value, 10) || 1))}
+                        className="w-10 bg-transparent border-none outline-none font-black text-slate-800 text-[10px] text-center p-0 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setSpNumber(prev => prev + 1)}
+                        className="w-4 h-4 rounded-full bg-white border border-slate-200 text-slate-600 hover:bg-slate-100 active:scale-95 flex items-center justify-center font-bold text-[8px] shadow-sm transition-all"
+                        title="Tambah nomor SP"
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              
+              <div className="text-[7.5px] font-bold text-slate-400 flex items-center justify-between px-1">
+                <span>Pratinjau Format SP: <span className="font-mono text-slate-600">{getFormattedSpNumber(spNumber)}</span></span>
+              </div>
+
               <div className="relative">
                 <textarea 
                   rows={4}
                   placeholder="Tempel teks pesanan...&#10;Contoh:&#10;Paracetamol 500mg 10&#10;Amoxicillin 5"
                   value={pastedOrder}
                   onChange={e => setPastedOrder(e.target.value)}
-                  className="w-full px-3 py-2.5 bg-slate-50 border border-slate-100 rounded-xl focus:ring-4 focus:ring-brand/5 focus:border-brand outline-none transition-all placeholder:text-slate-300 font-medium text-xs resize-none"
+                  className="w-full px-3 py-2 bg-slate-50 border border-slate-100 rounded-xl focus:ring-4 focus:ring-brand/5 focus:border-brand outline-none transition-all placeholder:text-slate-300 font-medium text-[10px] resize-none"
                 />
-                <div className="absolute bottom-2 right-3 text-[9px] font-bold text-slate-300 uppercase">
+                <div className="absolute bottom-2 right-3 text-[8px] font-bold text-slate-300 uppercase">
                   {pastedOrder.split("\n").filter(l => l.trim()).length} Baris
                 </div>
               </div>
@@ -918,7 +1161,7 @@ export default function App() {
                 onClick={processOrder}
                 disabled={!pastedOrder.trim() || isAiProcessing}
                 className={cn(
-                  "w-full font-bold py-3 rounded-xl shadow-xl active:scale-[0.99] transition-all flex items-center justify-center gap-2 group text-sm",
+                  "w-full font-bold py-2.5 rounded-xl shadow-xl active:scale-[0.99] transition-all flex items-center justify-center gap-2 group text-xs",
                   isAiProcessing 
                     ? "bg-slate-100 text-slate-400 cursor-not-allowed border border-slate-200 shadow-none" 
                     : matchingMode === "ai"
@@ -929,21 +1172,42 @@ export default function App() {
                 {isAiProcessing ? (
                   <>
                     <div className="w-4 h-4 border-2 border-slate-300 border-t-slate-500 rounded-full animate-spin" />
-                    <span>Processing with {matchingMode === "ai" ? "AI" : "System"}...</span>
+                    <span>Memproses dengan {matchingMode === "ai" ? "AI" : "Sistem"} ({processingProgress}%)</span>
                   </>
                 ) : (
                   <>
                     {matchingMode === "ai" ? "Match Data with AI" : "Match Data Offline"}
                     {matchingMode === "ai" ? (
-                      <Zap size={16} className="text-amber-400 fill-amber-400 animate-pulse" />
+                      <Zap size={14} className="text-amber-400 fill-amber-400 animate-pulse" />
                     ) : (
-                      <Database size={16} className="text-white" />
+                      <Database size={14} className="text-white" />
                     )}
                   </>
                 )}
               </button>
+
+              {isAiProcessing && (
+                <div className="bg-slate-50/50 border border-slate-100 rounded-xl p-3 space-y-2">
+                  <div className="flex items-center justify-between text-[8px] font-bold text-slate-500 uppercase tracking-widest">
+                    <span className="flex items-center gap-1">
+                      <RefreshCw size={8} className="animate-spin text-brand" />
+                      Progres Pencocokan ({matchingMode === "ai" ? "AI" : "Offline"})
+                    </span>
+                    <span className="font-mono text-slate-700 bg-slate-100 px-1.5 py-0.5 rounded text-[9px]">{processingProgress}%</span>
+                  </div>
+                  <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden border border-slate-200/50">
+                    <motion.div 
+                      className="h-full bg-brand rounded-full"
+                      initial={{ width: "0%" }}
+                      animate={{ width: `${processingProgress}%` }}
+                      transition={{ duration: 0.1 }}
+                    />
+                  </div>
+                </div>
+              )}
+
               {aiError && (
-                <div className="bg-red-50 border border-red-100 text-red-600 text-[10px] p-2 rounded-lg font-medium">
+                <div className="bg-red-50 border border-red-100 text-red-600 text-[9px] p-2 rounded-lg font-medium">
                   AI Match failed: {aiError}. Used local heuristic fallback.
                 </div>
               )}
@@ -960,32 +1224,41 @@ export default function App() {
               className="space-y-4"
             >
               <div className="flex items-center justify-between px-2">
-                <h2 className="text-[11px] font-bold text-slate-700 uppercase tracking-widest flex items-center gap-2">
-                  <RefreshCw size={12} />
+                <h2 className="text-[9px] font-bold text-slate-700 uppercase tracking-widest flex items-center gap-2">
+                  <RefreshCw size={10} />
                   Verifikasi Data
                 </h2>
                 <div className="flex items-center gap-2">
                   <button 
                     onClick={() => {
                       setItems(prev => prev.map(item => {
-                        if (item.matchedItem) return item;
-                        const match = autoMatchHeuristic(item.originalText);
+                        const { qty, unit, name } = parseOrderLine(item.originalText);
+                        const match = autoMatchHeuristic(name);
                         if (match) {
-                          return { ...item, matchedItem: match, unit: match.satuan };
+                          return { 
+                            ...item, 
+                            matchedItem: match, 
+                            unit: unit || match.satuan || "", 
+                            quantity: qty 
+                          };
                         }
-                        return item;
+                        return { 
+                          ...item, 
+                          quantity: qty, 
+                          unit: unit || item.unit 
+                        };
                       }));
                     }}
-                    className="flex items-center gap-2 px-3 py-1.5 rounded-full text-[9px] font-bold bg-brand text-white hover:bg-brand-hover shadow-md shadow-brand/20 active:scale-95 transition-all"
+                    className="flex items-center gap-2 px-2.5 py-1 rounded-full text-[8px] font-bold bg-brand text-white hover:bg-brand-hover shadow-md shadow-brand/20 active:scale-95 transition-all"
                   >
-                    <RefreshCw size={12} />
+                    <RefreshCw size={10} />
                     Auto Match (DB Only)
                   </button>
                   <button 
                     onClick={() => {if(confirm("Hapus semua list?")) setItems([])}}
-                    className="p-1.5 text-slate-400 hover:text-red-500 bg-white border border-slate-200 rounded-full transition-colors shadow-sm"
+                    className="p-1 text-slate-400 hover:text-red-500 bg-white border border-slate-200 rounded-full transition-colors shadow-sm"
                   >
-                    <Trash2 size={12} />
+                    <Trash2 size={10} />
                   </button>
                 </div>
               </div>
@@ -995,18 +1268,18 @@ export default function App() {
                   <table className="w-full text-left border-collapse">
                     <thead>
                       <tr className="bg-slate-50 border-b border-slate-100">
-                        <th className="px-2 py-2 text-[8px] font-black uppercase tracking-widest text-slate-400 w-[22%]">Order Asli</th>
-                        <th className="px-2 py-2 text-[8px] font-black uppercase tracking-widest text-slate-400">Pilih Produk</th>
-                        <th className="px-2 py-2 text-[8px] font-black uppercase tracking-widest text-slate-400 w-12 text-center">Qty</th>
-                        <th className="px-2 py-2 text-[8px] font-black uppercase tracking-widest text-slate-400 w-12 text-center">Sat</th>
-                        <th className="px-2 py-2 text-[8px] font-black uppercase tracking-widest text-slate-400 w-16"></th>
+                        <th className="px-2 py-2 text-[7px] font-black uppercase tracking-widest text-slate-400 w-[22%]">Order Asli</th>
+                        <th className="px-2 py-2 text-[7px] font-black uppercase tracking-widest text-slate-400">Pilih Produk</th>
+                        <th className="px-2 py-2 text-[7px] font-black uppercase tracking-widest text-slate-400 w-12 text-center">Qty</th>
+                        <th className="px-2 py-2 text-[7px] font-black uppercase tracking-widest text-slate-400 w-12 text-center">Sat</th>
+                        <th className="px-2 py-2 text-[7px] font-black uppercase tracking-widest text-slate-400 w-16"></th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-50">
                       {items.map((item) => (
                         <tr key={item.id} className="group hover:bg-slate-50/30 transition-colors">
                           <td className="px-2 py-2">
-                            <p className="text-[9px] font-bold text-slate-600 leading-relaxed bg-slate-50 px-1.5 py-1 rounded-md border border-slate-100 whitespace-normal break-words">
+                            <p className="text-[8px] font-bold text-slate-600 leading-relaxed bg-slate-50 px-1.5 py-0.5 rounded-md border border-slate-100 whitespace-normal break-words">
                               {item.originalText}
                             </p>
                           </td>
@@ -1019,13 +1292,15 @@ export default function App() {
                                 onAutoMatch={() => handleLocalMatch(item.id, item.originalText)}
                                 selectedItem={item.matchedItem}
                                 onSelect={(dbItem) => {
-                                  updateItem(item.id, { matchedItem: dbItem, unit: dbItem.satuan });
-                                  setTimeout(() => {
-                                    document.getElementById(`qty-${item.id}`)?.focus();
-                                  }, 10);
+                                  updateItem(item.id, { matchedItem: dbItem, unit: dbItem ? dbItem.satuan : (item.unit || "") });
+                                  if (dbItem) {
+                                    setTimeout(() => {
+                                      document.getElementById(`qty-${item.id}`)?.focus();
+                                    }, 10);
+                                  }
                                 }}
                               />
-                              {item.matchedItem && learnedMatches[item.originalText] === item.matchedItem.nama && (
+                              {item.matchedItem && isLearnedMatch(item.originalText, item.matchedItem.nama) && (
                                 <div className="absolute -top-2 -right-1 bg-purple-500 text-white rounded-full p-0.5 shadow-sm border border-white z-10 animate-bounce cursor-help" title="Diproses menggunakan pola yang telah dipelajari">
                                   <Brain size={8} strokeWidth={3} />
                                 </div>
@@ -1038,7 +1313,7 @@ export default function App() {
                               type="text" 
                               value={item.quantity}
                               onChange={e => updateItem(item.id, { quantity: e.target.value })}
-                              className="w-full text-center py-1 bg-white border border-slate-100 rounded-lg font-black text-slate-800 transition-all focus:border-brand outline-none text-[10px]"
+                              className="w-full text-center py-1 bg-white border border-slate-100 rounded-lg font-black text-slate-800 transition-all focus:border-brand outline-none text-[9px]"
                             />
                           </td>
                           <td className="px-2 py-2 text-center">
@@ -1046,24 +1321,24 @@ export default function App() {
                               type="text" 
                               value={item.unit}
                               onChange={e => updateItem(item.id, { unit: e.target.value })}
-                              className="w-full text-center py-1 bg-white border border-slate-100 rounded-lg font-bold text-slate-500 transition-all focus:border-brand outline-none text-[8px] uppercase tracking-wider"
+                              className="w-full text-center py-1 bg-white border border-slate-100 rounded-lg font-bold text-slate-500 transition-all focus:border-brand outline-none text-[7px] uppercase tracking-wider"
                             />
                           </td>
                           <td className="px-2 py-2">
                              <div className="flex items-center justify-end gap-2">
                                 <button 
                                   onClick={() => handleLocalMatch(item.id, item.originalText)}
-                                  className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg transition-all text-[9px] font-black uppercase tracking-tight border border-brand/10 bg-brand/5 text-brand hover:bg-brand/10 hover:border-brand/20 active:scale-90 shadow-sm whitespace-nowrap"
+                                  className="flex items-center gap-1 px-1.5 py-1 rounded-lg transition-all text-[7.5px] font-black uppercase tracking-tight border border-brand/10 bg-brand/5 text-brand hover:bg-brand/10 hover:border-brand/20 active:scale-90 shadow-sm whitespace-nowrap"
                                   title="Smart Auto Match"
                                 >
-                                  <Sparkles size={12} />
+                                  <Sparkles size={10} />
                                   <span>Smart Match</span>
                                 </button>
                                 <button 
                                   onClick={() => removeItem(item.id)}
-                                  className="p-1.5 text-slate-200 hover:text-red-500 transition-colors"
+                                  className="p-1 text-slate-200 hover:text-red-500 transition-colors"
                                 >
-                                  <Trash2 size={12} />
+                                  <Trash2 size={10} />
                                 </button>
                              </div>
                           </td>
@@ -1072,14 +1347,14 @@ export default function App() {
                     </tbody>
                   </table>
                 </div>
-                <div className="p-6 bg-slate-50/50 border-t flex flex-col sm:flex-row items-center justify-between gap-4">
-                  <div className="flex items-center gap-2 text-[10px] font-bold text-slate-400 uppercase tracking-widest">
-                    <Clock size={12} />
+                <div className="p-4 bg-slate-50/50 border-t flex flex-col sm:flex-row items-center justify-between gap-4">
+                  <div className="flex items-center gap-2 text-[8px] font-bold text-slate-400 uppercase tracking-widest">
+                    <Clock size={10} />
                     Ready to Generate Final Output
                   </div>
                   <button 
                     onClick={generateOutput}
-                    className="w-full sm:w-auto bg-slate-900 hover:bg-black text-white px-10 py-4 rounded-2xl font-bold shadow-2xl shadow-slate-300 transform active:scale-95 transition-all text-sm"
+                    className="w-full sm:w-auto bg-slate-900 hover:bg-black text-white px-6 py-2.5 rounded-xl font-bold shadow-xl shadow-slate-300 transform active:scale-95 transition-all text-xs"
                   >
                     Generate Final Result
                   </button>
@@ -1102,45 +1377,45 @@ export default function App() {
               <div className="relative z-10 space-y-6">
                 <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
                   <div>
-                    <h3 className="text-lg font-black tracking-tight flex items-center gap-2">
-                      <div className="w-6 h-6 bg-brand rounded-lg flex items-center justify-center">
-                        <CheckCircle2 size={14} />
+                    <h3 className="text-sm font-black tracking-tight flex items-center gap-2">
+                      <div className="w-5 h-5 bg-brand rounded-lg flex items-center justify-center">
+                        <CheckCircle2 size={12} />
                       </div>
                       Final Result
                     </h3>
-                    <p className="text-slate-500 text-[9px] font-bold uppercase mt-1 tracking-widest">Format Siap Kirim</p>
+                    <p className="text-slate-500 text-[8px] font-bold uppercase mt-1 tracking-widest">Format Siap Kirim</p>
                   </div>
                   <button 
                     onClick={copyToClipboard}
                     className={cn(
-                      "flex items-center gap-2 px-6 py-3 rounded-xl font-black transition-all transform active:scale-95 text-xs",
+                      "flex items-center gap-2 px-4 py-2 rounded-lg font-black transition-all transform active:scale-95 text-[10px]",
                       isCopied ? "bg-emerald-500 text-white" : "bg-brand text-white hover:bg-brand-hover shadow-xl shadow-brand/20"
                     )}
                   >
                     {isCopied ? (
                       <>
-                        <CheckCircle2 size={14} />
+                        <CheckCircle2 size={12} />
                         Disalin!
                       </>
                     ) : (
                       <>
-                        <Copy size={14} />
+                        <Copy size={12} />
                         Copy Clipboard
                       </>
                     )}
                   </button>
                 </div>
 
-                <div className="bg-slate-800/80 backdrop-blur-md p-6 rounded-2xl border border-slate-700/50 shadow-inner">
+                <div className="bg-slate-800/80 backdrop-blur-md p-4 rounded-xl border border-slate-700/50 shadow-inner">
                   <textarea 
                     value={outputText}
                     onChange={(e) => setOutputText(e.target.value)}
-                    className="w-full h-[300px] bg-transparent border-none outline-none font-mono text-[10px] text-slate-200 whitespace-pre-wrap leading-relaxed resize-none scrollbar-thin scrollbar-thumb-slate-700"
+                    className="w-full h-[250px] bg-transparent border-none outline-none font-mono text-[9px] text-slate-200 whitespace-pre-wrap leading-relaxed resize-none scrollbar-thin scrollbar-thumb-slate-700"
                     placeholder="Hasil generate akan muncul di sini..."
                   />
                 </div>
 
-                <div className="flex items-center justify-center gap-6 text-[8px] font-bold text-slate-500 uppercase tracking-[0.2em]">
+                <div className="flex items-center justify-center gap-6 text-[7px] font-bold text-slate-500 uppercase tracking-[0.2em]">
                   <span>{items.length} Items</span>
                   <span>•</span>
                   <span>{new Date().toLocaleDateString()}</span>
@@ -1162,6 +1437,30 @@ export default function App() {
           <Plus size={24} className="rotate-45" />
         </button>
       </div>
+
+      {/* Floating Toast Notification */}
+      <AnimatePresence>
+        {toast && (
+          <motion.div 
+            initial={{ opacity: 0, y: 50, scale: 0.9 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 20, scale: 0.9 }}
+            className={cn(
+              "fixed bottom-24 right-6 z-50 flex items-center gap-2 px-3 py-2.5 rounded-xl shadow-2xl border text-[9px] font-bold uppercase tracking-wider backdrop-blur-md",
+              toast.type === "success" 
+                ? "bg-emerald-500/95 text-white border-emerald-400" 
+                : toast.type === "error" 
+                  ? "bg-rose-500/95 text-white border-rose-400" 
+                  : "bg-slate-950/95 text-white border-slate-800"
+            )}
+          >
+            {toast.type === "success" && <CheckCircle2 size={12} className="text-white animate-pulse" />}
+            {toast.type === "error" && <AlertCircle size={12} className="text-white animate-bounce" />}
+            {toast.type === "info" && <Sparkles size={12} className="text-white animate-spin" />}
+            <span>{toast.message}</span>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }
@@ -1177,7 +1476,7 @@ function ItemSelector({
   db: DbItem[], 
   fuse: Fuse<DbItem>, 
   selectedItem: DbItem | null, 
-  onSelect: (item: DbItem) => void,
+  onSelect: (item: DbItem | null) => void,
   originalText?: string,
   onAutoMatch?: () => void
 }) {
@@ -1218,9 +1517,10 @@ function ItemSelector({
   return (
     <div className="relative w-full" ref={dropdownRef}>
       <button 
+        type="button"
         onClick={() => setIsOpen(!isOpen)}
         className={cn(
-          "w-full flex items-center justify-between px-3 py-2.5 bg-white border rounded-xl text-[10px] text-left transition-all duration-200",
+          "w-full flex items-center justify-between pl-3 pr-12 py-2.5 bg-white border rounded-xl text-[10px] text-left transition-all duration-200",
           selectedItem 
             ? "border-emerald-200 bg-emerald-50/30 text-slate-900 shadow-sm" 
             : "border-slate-200 text-slate-400 hover:border-slate-300 bg-slate-50/30",
@@ -1242,13 +1542,36 @@ function ItemSelector({
             </>
           ) : (
             <div className="flex items-center gap-2">
-              <Search size={10} className="text-slate-300" />
-              <span className="font-medium tracking-tight">Cari Produk...</span>
+              <div className="w-1.5 h-1.5 rounded-full bg-slate-400 shrink-0"></div>
+              <span className="font-semibold text-slate-500 tracking-tight italic">Gunakan Teks Asli (Klik pautkan)</span>
             </div>
           )}
         </div>
-        <ChevronDown size={12} className={cn("ml-2 transition-transform duration-300 shrink-0 text-slate-400", isOpen && "rotate-180")} />
       </button>
+
+      <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1 z-10 pointer-events-auto">
+        {selectedItem && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onSelect(null);
+            }}
+            className="p-1 text-slate-400 hover:text-red-500 hover:bg-red-50 rounded-md transition-colors"
+            title="Batal pilih / Jangan pilih barang"
+          >
+            <X size={10} />
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => setIsOpen(!isOpen)}
+          className="p-1 text-slate-400 hover:text-slate-600 rounded-md transition-colors"
+        >
+          <ChevronDown size={10} className={cn("transition-transform duration-300", isOpen && "rotate-180")} />
+        </button>
+      </div>
 
       <AnimatePresence>
         {isOpen && (
@@ -1297,6 +1620,24 @@ function ItemSelector({
             </div>
             
             <div className="max-h-[280px] overflow-auto scrollbar-thin scrollbar-thumb-slate-200">
+              {/* Option to Not Match / Reset Matching */}
+              <button 
+                type="button"
+                onClick={() => { onSelect(null); setIsOpen(false); setSearch(""); }}
+                className="w-full text-left px-4 py-2 bg-rose-50/60 hover:bg-rose-50 border-b border-rose-100 flex items-center justify-between text-rose-600 transition-colors group shrink-0"
+                title="Gunakan teks asli dan lewati pencarian produk ini"
+              >
+                <div className="flex items-center gap-2">
+                  <XCircle size={12} className="shrink-0 text-rose-500" />
+                  <div className="flex flex-col">
+                    <span className="text-[10px] font-black uppercase tracking-wider leading-none">Jangan Pilih / Gunakan Teks Asli</span>
+                    <span className="text-[8px] text-slate-400 font-semibold normal-case mt-1 max-w-[200px] truncate">
+                      Gunakan: "{originalText || "teks asli"}"
+                    </span>
+                  </div>
+                </div>
+                <span className="text-[7px] font-extrabold px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 uppercase tracking-widest shrink-0">Lewati</span>
+              </button>
 
               {results.length > 0 ? (
                 <div className="py-2">
