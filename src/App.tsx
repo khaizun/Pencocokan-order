@@ -19,13 +19,15 @@ import {
   Eye,
   EyeOff,
   X,
-  XCircle
+  XCircle,
+  BarChart3,
+  Download
 } from "lucide-react";
 import * as XLSX from "xlsx";
 import { motion, AnimatePresence } from "motion/react";
 import Fuse from "fuse.js";
 import { cn } from "@/src/lib/utils";
-import { DbItem, OrderItem } from "@/src/types";
+import { DbItem, OrderItem, SpItemSnapshot, SpStatRecord } from "@/src/types";
 
 const NOISE_WORDS = new Set([
   "fls", "flks", "btl", "btls", "box", "dus", "pcs", "bks", "pkt", "strip", "sch", "sachet", "amp", "ampul", "vial", "pot", "tube", "gr", "mg", "ml", "mcg", "iu", "unit", "x",
@@ -42,6 +44,56 @@ const toTitleCase = (str: string): string => {
       return word.charAt(0).toUpperCase() + word.slice(1);
     })
     .join(" ");
+};
+
+const stripParentheses = (str: string): string => {
+  if (!str) return "";
+  let cleaned = str;
+  while (/\([^()]*\)/.test(cleaned)) {
+    cleaned = cleaned.replace(/\([^()]*\)/g, "");
+  }
+  return cleaned.replace(/\s+/g, " ").trim();
+};
+
+const parseNumericQty = (qtyStr: string): number => {
+  if (!qtyStr) return 0;
+  const cleaned = String(qtyStr).trim().replace(/,/g, ".");
+  if (cleaned.includes("+")) {
+    return cleaned
+      .split("+")
+      .reduce((sum, part) => sum + parseNumericQty(part), 0);
+  }
+  if (cleaned.includes("/")) {
+    const [num, den] = cleaned.split("/").map(Number);
+    if (!isNaN(num) && !isNaN(den) && den !== 0) {
+      return num / den;
+    }
+  }
+  const val = parseFloat(cleaned);
+  return isNaN(val) ? 0 : val;
+};
+
+const parseNumericPrice = (harga?: number | string): number => {
+  if (harga === undefined || harga === null || harga === "") return 0;
+  if (typeof harga === "number") return isNaN(harga) ? 0 : harga;
+  let str = String(harga).replace(/rp/gi, "").trim();
+  if (/^\d{1,3}(\.\d{3})+(,\d+)?$/.test(str)) {
+    str = str.replace(/\./g, "").replace(",", ".");
+  } else if (/^\d{1,3}(,\d{3})+(\.\d+)?$/.test(str)) {
+    str = str.replace(/,/g, "");
+  } else {
+    str = str.replace(/[^\d.,]/g, "").replace(",", ".");
+  }
+  const val = parseFloat(str);
+  return isNaN(val) ? 0 : val;
+};
+
+const formatQtyValue = (val: number): string => {
+  return val.toLocaleString("id-ID", { maximumFractionDigits: 2 });
+};
+
+const formatRupiah = (val: number): string => {
+  return `Rp ${Math.round(val).toLocaleString("id-ID")}`;
 };
 
 const getRomanMonth = (month: number): string => {
@@ -280,6 +332,12 @@ export default function App() {
   const [showApiKey, setShowApiKey] = useState(false);
   const [matchingMode, setMatchingMode] = useState<"ai" | "offline">("ai");
   const [learnedMatches, setLearnedMatches] = useState<Record<string, string>>({});
+  const [activeTab, setActiveTab] = useState<"order" | "statistik">("order");
+  const [spStats, setSpStats] = useState<SpStatRecord[]>([]);
+  const [spStatsSearch, setSpStatsSearch] = useState("");
+  const [expandedSpId, setExpandedSpId] = useState<string | null>(null);
+  const [lastGeneratedStatId, setLastGeneratedStatId] = useState<string | null>(null);
+  const [showAllRankings, setShowAllRankings] = useState(false);
   const [toast, setToast] = useState<{ message: string; type: "success" | "error" | "info" } | null>(null);
   const toastTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 
@@ -324,33 +382,75 @@ export default function App() {
     return { qty, unit, name };
   }, []);
 
-  const isLearnedMatch = useCallback((text: string, matchedName: string): boolean => {
-    if (!text || !matchedName) return false;
-    
-    // 1. Exact raw key match
-    if (learnedMatches[text] === matchedName) return true;
-    
-    // 2. Exact lowercase match
-    const lowerText = text.trim().toLowerCase();
-    for (const [key, val] of Object.entries(learnedMatches)) {
-      if (val === matchedName && key.trim().toLowerCase() === lowerText) {
-        return true;
-      }
+  // Pre-compiled maps for learned matches to enable O(1) matching speed
+  const learnedLookup = useMemo(() => {
+    const rawMap = new Map<string, string>();
+    const lowerMap = new Map<string, string>();
+    const parsedMap = new Map<string, string>();
+
+    Object.entries(learnedMatches).forEach(([key, val]) => {
+      const trimmedKey = key.trim();
+      const lowerKey = trimmedKey.toLowerCase();
+      const valStr = String(val);
+      rawMap.set(key, valStr);
+      lowerMap.set(lowerKey, valStr);
+
+      // Extract and cache the parsed name
+      const parsed = parseOrderLine(key);
+      const parsedKeyName = parsed.name.trim().toLowerCase();
+      parsedMap.set(parsedKeyName, valStr);
+    });
+
+    return { rawMap, lowerMap, parsedMap };
+  }, [learnedMatches, parseOrderLine]);
+
+  // A fast cache for queries resolved to a learned match name during a match session
+  const resolvedLearnedCache = useMemo(() => {
+    return new Map<string, string | null>();
+  }, [learnedMatches]);
+
+  const getLearnedMatchName = useCallback((text: string): string | null => {
+    if (!text) return null;
+    if (resolvedLearnedCache.has(text)) {
+      return resolvedLearnedCache.get(text) ?? null;
     }
+
+    let result: string | null = null;
     
-    // 3. Parsed name match
-    const parsedTextName = parseOrderLine(text).name.trim().toLowerCase();
-    for (const [key, val] of Object.entries(learnedMatches)) {
-      if (val === matchedName) {
-        const parsedKeyName = parseOrderLine(key).name.trim().toLowerCase();
-        if (parsedKeyName === parsedTextName || parsedKeyName === lowerText) {
-          return true;
+    if (learnedLookup.rawMap.has(text)) {
+      result = learnedLookup.rawMap.get(text) || null;
+    } else {
+      const lowerText = text.trim().toLowerCase();
+      if (learnedLookup.lowerMap.has(lowerText)) {
+        result = learnedLookup.lowerMap.get(lowerText) || null;
+      } else {
+        const parsedTextName = parseOrderLine(text).name.trim().toLowerCase();
+        if (learnedLookup.parsedMap.has(parsedTextName)) {
+          result = learnedLookup.parsedMap.get(parsedTextName) || null;
+        } else if (learnedLookup.parsedMap.has(lowerText)) {
+          result = learnedLookup.parsedMap.get(lowerText) || null;
         }
       }
     }
-    
-    return false;
-  }, [learnedMatches, parseOrderLine]);
+
+    resolvedLearnedCache.set(text, result);
+    return result;
+  }, [learnedLookup, parseOrderLine, resolvedLearnedCache]);
+
+  const isLearnedMatch = useCallback((text: string, matchedName: string): boolean => {
+    return getLearnedMatchName(text) === matchedName;
+  }, [getLearnedMatchName]);
+
+  // Fast O(1) lookup map of database items by lowercase name
+  const dbByNameMap = useMemo(() => {
+    const map = new Map<string, DbItem>();
+    db.forEach(item => {
+      if (item.nama) {
+        map.set(item.nama.toLowerCase().trim(), item);
+      }
+    });
+    return map;
+  }, [db]);
 
   // Intelligent Term Weighting (TF-IDF Lite)
   // Calculates how "unique" a word is across your database
@@ -517,6 +617,7 @@ export default function App() {
     const savedMode = localStorage.getItem("matching_mode");
     const savedLearned = localStorage.getItem("learned_matches");
     const savedSpNumber = localStorage.getItem("sp_number");
+    const savedSpStats = localStorage.getItem("sp_statistics");
 
     if (savedName) setApotekName(savedName);
     if (savedSpNumber) setSpNumber(parseInt(savedSpNumber, 10));
@@ -528,6 +629,16 @@ export default function App() {
         setLearnedMatches(JSON.parse(savedLearned));
       } catch (e) {
         console.error("Failed to load learned matches", e);
+      }
+    }
+    if (savedSpStats) {
+      try {
+        const parsedStats = JSON.parse(savedSpStats);
+        if (Array.isArray(parsedStats)) {
+          setSpStats(parsedStats);
+        }
+      } catch (e) {
+        console.error("Failed to load SP statistics", e);
       }
     }
     if (savedItems) {
@@ -557,6 +668,7 @@ export default function App() {
       localStorage.setItem("matching_mode", matchingMode);
       localStorage.setItem("learned_matches", JSON.stringify(learnedMatches));
       localStorage.setItem("sp_number", String(spNumber));
+      localStorage.setItem("sp_statistics", JSON.stringify(spStats));
       setLastSaved(new Date());
       
       // Artificial delay for UI feedback
@@ -566,7 +678,7 @@ export default function App() {
     const timer = setTimeout(save, 2000); // Save after 2 seconds of inactivity
 
     return () => clearTimeout(timer);
-  }, [apotekName, pastedOrder, items, geminiApiKey, matchingMode, learnedMatches, spNumber]);
+  }, [apotekName, pastedOrder, items, geminiApiKey, matchingMode, learnedMatches, spNumber, spStats]);
 
   // Periodic Backup: Every 30 seconds
   useEffect(() => {
@@ -578,11 +690,12 @@ export default function App() {
       localStorage.setItem("matching_mode", matchingMode);
       localStorage.setItem("learned_matches", JSON.stringify(learnedMatches));
       localStorage.setItem("sp_number", String(spNumber));
+      localStorage.setItem("sp_statistics", JSON.stringify(spStats));
       setLastSaved(new Date());
     }, 30000);
 
     return () => clearInterval(interval);
-  }, [apotekName, pastedOrder, items, geminiApiKey, matchingMode, learnedMatches, spNumber]);
+  }, [apotekName, pastedOrder, items, geminiApiKey, matchingMode, learnedMatches, spNumber, spStats]);
 
   // Persistence: Fuse setup
   const fuse = useMemo(() => {
@@ -707,18 +820,34 @@ export default function App() {
   const autoMatchHeuristic = useCallback((text: string): DbItem | null => {
     if (!text || db.length === 0) return null;
     
-    // Check learned memory first (absolute priority)
-    for (const item of db) {
-      if (isLearnedMatch(text, item.nama)) {
-        return item;
-      }
+    const cleanText = text.trim();
+    const lowerText = cleanText.toLowerCase();
+
+    // 1. Check learned memory first (absolute priority)
+    const learnedName = getLearnedMatchName(cleanText);
+    if (learnedName) {
+      const match = dbByNameMap.get(learnedName.toLowerCase().trim()) || db.find(it => it.nama === learnedName);
+      if (match) return match;
     }
 
+    // 2. Check exact name match in database (O(1) lookup!)
+    if (dbByNameMap.has(lowerText)) {
+      return dbByNameMap.get(lowerText) || null;
+    }
+
+    // 3. Check exact match for parsed name
+    const { name: parsedName } = parseOrderLine(cleanText);
+    const lowerParsedName = parsedName.toLowerCase().trim();
+    if (dbByNameMap.has(lowerParsedName)) {
+      return dbByNameMap.get(lowerParsedName) || null;
+    }
+
+    // 4. Fuzzy heuristics scoring (fallback when exact match isn't present)
     let bestMatch: DbItem | null = null;
     let maxScore = -Infinity;
 
     for (const item of db) {
-      const score = calculateMatchScore(text, item);
+      const score = calculateMatchScore(cleanText, item);
       if (score > maxScore) {
         maxScore = score;
         bestMatch = item;
@@ -727,7 +856,7 @@ export default function App() {
 
     // Match threshold set to 300 (representing 30% of the base 1000-point scale)
     return (maxScore >= 300) ? bestMatch : null;
-  }, [db, calculateMatchScore, isLearnedMatch]);
+  }, [db, calculateMatchScore, getLearnedMatchName, dbByNameMap, parseOrderLine]);
 
   const runOfflineMatching = async (lines: string[]) => {
     setProcessingProgress(0);
@@ -749,8 +878,10 @@ export default function App() {
       const progress = Math.round(((i + 1) / lines.length) * 100);
       setProcessingProgress(progress);
       
-      // Yield to show smooth UI/progress bar increments
-      await new Promise(resolve => setTimeout(resolve, 40));
+      // Yield to show smooth UI/progress bar increments, but only every 25 items to run at maximum native speed
+      if (i % 25 === 0) {
+        await new Promise(resolve => setTimeout(resolve, 0));
+      }
     }
     setItems(fallbackItems);
   };
@@ -848,14 +979,91 @@ export default function App() {
     const titleCasedApotek = toTitleCase(apotekName);
     const formattedSp = getFormattedSpNumber(spNumber);
     let text = `${titleCasedApotek}\nNomor SP : ${formattedSp}\n\n`;
+
+    const unitBreakdown: Record<string, number> = {};
+    const categoryBreakdown: Record<string, number> = {};
+    const itemSnapshots: SpItemSnapshot[] = [];
+    let matchedCount = 0;
+    let totalQty = 0;
+    let estimatedTotal = 0;
+    let pricedItemsCount = 0;
+
     items.forEach((item) => {
-      const name = toTitleCase(item.matchedItem?.nama || item.originalText);
+      const rawName = item.matchedItem?.nama || item.originalText;
+      const name = toTitleCase(stripParentheses(rawName));
       const qtyStr = item.quantity ? String(item.quantity).trim() : "";
-      const unitStr = item.unit ? toTitleCase(String(item.unit).trim()) : "";
+      const unitStr = item.unit ? toTitleCase(stripParentheses(String(item.unit).trim())) : "";
       const prefix = [qtyStr, unitStr].filter(Boolean).join(" ");
       text += `${prefix ? prefix + " => " : ""}${name}\n`;
+
+      const isMatched = Boolean(item.matchedItem);
+      if (isMatched) matchedCount++;
+
+      const numericQty = parseNumericQty(qtyStr || "1");
+      totalQty += numericQty;
+
+      const unitKey = unitStr || "Lainnya";
+      unitBreakdown[unitKey] = (unitBreakdown[unitKey] || 0) + numericQty;
+
+      const kategori = item.matchedItem?.kategori?.trim();
+      if (kategori) {
+        const cleanKategori = toTitleCase(kategori);
+        categoryBreakdown[cleanKategori] = (categoryBreakdown[cleanKategori] || 0) + 1;
+      }
+
+      const unitPrice = parseNumericPrice(item.matchedItem?.harga);
+      const subtotal = unitPrice > 0 ? unitPrice * numericQty : 0;
+      if (unitPrice > 0) {
+        pricedItemsCount++;
+        estimatedTotal += subtotal;
+      }
+
+      itemSnapshots.push({
+        name,
+        originalText: item.originalText,
+        quantity: qtyStr || "1",
+        numericQty,
+        unit: unitStr || "-",
+        matched: isMatched,
+        kategori: kategori ? toTitleCase(kategori) : undefined,
+        harga: unitPrice > 0 ? unitPrice : undefined,
+        subtotal: subtotal > 0 ? subtotal : undefined,
+      });
     });
+
+    const totalItems = items.length;
+    const unmatchedCount = totalItems - matchedCount;
+    const matchRate = totalItems > 0 ? Math.round((matchedCount / totalItems) * 100) : 0;
+    const newStatId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+    const newStatRecord: SpStatRecord = {
+      id: newStatId,
+      spNumber,
+      formattedSp,
+      apotekName: titleCasedApotek || "Tanpa Nama Apotek",
+      generatedAt: new Date().toISOString(),
+      matchingMode,
+      totalItems,
+      matchedCount,
+      unmatchedCount,
+      matchRate,
+      totalQty,
+      unitBreakdown,
+      categoryBreakdown,
+      estimatedTotal,
+      pricedItemsCount,
+      outputText: text,
+      items: itemSnapshots,
+    };
+
     setOutputText(text);
+    setLastGeneratedStatId(newStatId);
+    setExpandedSpId(newStatId);
+    setSpStats((prev) => {
+      const updated = [newStatRecord, ...prev];
+      localStorage.setItem("sp_statistics", JSON.stringify(updated));
+      return updated;
+    });
 
     // Auto-increment SP number automatically for the next generation
     setSpNumber(prev => {
@@ -865,6 +1073,219 @@ export default function App() {
     });
 
     showToast(`Berhasil generate hasil akhir, SP ${formattedSp}!`, "success");
+  };
+
+  const currentSpStat = useMemo(() => {
+    if (!lastGeneratedStatId) return null;
+    return spStats.find((s) => s.id === lastGeneratedStatId) || null;
+  }, [spStats, lastGeneratedStatId]);
+
+  const filteredSpStats = useMemo(() => {
+    const q = spStatsSearch.trim().toLowerCase();
+    if (!q) return spStats;
+    return spStats.filter(
+      (s) =>
+        s.formattedSp.toLowerCase().includes(q) ||
+        s.apotekName.toLowerCase().includes(q) ||
+        s.items.some((it) => it.name.toLowerCase().includes(q))
+    );
+  }, [spStats, spStatsSearch]);
+
+  const aggregateSpStats = useMemo(() => {
+    const totalSp = spStats.length;
+    const totalItems = spStats.reduce((sum, s) => sum + s.totalItems, 0);
+    const totalMatched = spStats.reduce((sum, s) => sum + s.matchedCount, 0);
+    const totalQty = spStats.reduce((sum, s) => sum + s.totalQty, 0);
+    const totalEstimated = spStats.reduce((sum, s) => sum + s.estimatedTotal, 0);
+    const avgMatchRate =
+      totalItems > 0 ? Math.round((totalMatched / totalItems) * 100) : 0;
+
+    const unitTotals: Record<string, number> = {};
+    spStats.forEach((s) => {
+      Object.entries(s.unitBreakdown).forEach(([unit, qty]) => {
+        unitTotals[unit] = (unitTotals[unit] || 0) + Number(qty);
+      });
+    });
+
+    const topUnits = Object.entries(unitTotals)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 3);
+
+    return {
+      totalSp,
+      totalItems,
+      totalMatched,
+      totalQty,
+      totalEstimated,
+      avgMatchRate,
+      topUnits,
+    };
+  }, [spStats]);
+
+  const itemRankings = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        key: string;
+        name: string;
+        totalQty: number;
+        spIds: Set<string>;
+        occurrences: number;
+        units: Record<string, number>;
+        totalEstimated: number;
+        matched: boolean;
+      }
+    >();
+
+    spStats.forEach((stat) => {
+      stat.items.forEach((it) => {
+        const cleanName = (it.name || it.originalText || "").trim();
+        if (!cleanName) return;
+        const key = cleanName.toLowerCase();
+        const qty = Number(it.numericQty) || 0;
+        const unitLabel = (it.unit || "Unit").trim() || "Unit";
+
+        let entry = map.get(key);
+        if (!entry) {
+          entry = {
+            key,
+            name: cleanName,
+            totalQty: 0,
+            spIds: new Set<string>(),
+            occurrences: 0,
+            units: {},
+            totalEstimated: 0,
+            matched: it.matched,
+          };
+          map.set(key, entry);
+        }
+
+        entry.totalQty += qty;
+        entry.spIds.add(stat.id);
+        entry.occurrences += 1;
+        entry.units[unitLabel] = (entry.units[unitLabel] || 0) + qty;
+        entry.totalEstimated += Number(it.subtotal) || 0;
+        if (it.matched) entry.matched = true;
+      });
+    });
+
+    const rows = Array.from(map.values()).map((entry) => {
+      const unitSummary = Object.entries(entry.units)
+        .sort((a, b) => Number(b[1]) - Number(a[1]))
+        .map(([u, q]) => `${formatQtyValue(Number(q))} ${u}`)
+        .join(" · ");
+
+      const spCount = entry.spIds.size;
+      const spShare = spStats.length > 0 ? Math.round((spCount / spStats.length) * 100) : 0;
+
+      return {
+        key: entry.key,
+        name: entry.name,
+        totalQty: entry.totalQty,
+        spCount,
+        occurrences: entry.occurrences,
+        spShare,
+        unitSummary,
+        totalEstimated: entry.totalEstimated,
+        matched: entry.matched,
+      };
+    });
+
+    const byQty = [...rows].sort(
+      (a, b) => b.totalQty - a.totalQty || b.spCount - a.spCount || a.name.localeCompare(b.name)
+    );
+
+    const byFreq = [...rows].sort(
+      (a, b) => b.spCount - a.spCount || b.totalQty - a.totalQty || a.name.localeCompare(b.name)
+    );
+
+    return {
+      totalUniqueItems: rows.length,
+      byQty,
+      byFreq,
+    };
+  }, [spStats]);
+
+  const deleteSpStat = (id: string) => {
+    setSpStats((prev) => {
+      const updated = prev.filter((s) => s.id !== id);
+      localStorage.setItem("sp_statistics", JSON.stringify(updated));
+      return updated;
+    });
+    if (expandedSpId === id) setExpandedSpId(null);
+    if (lastGeneratedStatId === id) setLastGeneratedStatId(null);
+    showToast("Data statistik SP dihapus", "info");
+  };
+
+  const clearAllSpStats = () => {
+    if (confirm("Hapus seluruh riwayat statistik SP?")) {
+      setSpStats([]);
+      setExpandedSpId(null);
+      setLastGeneratedStatId(null);
+      localStorage.removeItem("sp_statistics");
+      showToast("Seluruh statistik SP telah direset", "info");
+    }
+  };
+
+  const exportSpStatsToExcel = () => {
+    if (spStats.length === 0) return;
+
+    const summaryRows = spStats.map((s) => ({
+      "Nomor SP": s.formattedSp,
+      "Apotek / Client": s.apotekName,
+      "Waktu Generate": new Date(s.generatedAt).toLocaleString("id-ID"),
+      "Mode Matching": s.matchingMode === "ai" ? "AI Online" : "Sistem Offline",
+      "Total Jenis Item": s.totalItems,
+      "Cocok DB": s.matchedCount,
+      "Manual / Teks Asli": s.unmatchedCount,
+      "Akurasi DB (%)": s.matchRate,
+      "Total Kuantitas": s.totalQty,
+      "Rincian Satuan": Object.entries(s.unitBreakdown)
+        .map(([u, q]) => `${formatQtyValue(Number(q))} ${u}`)
+        .join(", "),
+      "Estimasi Nilai (Rp)": s.pricedItemsCount > 0 ? Math.round(s.estimatedTotal) : 0,
+    }));
+
+    const detailRows: Record<string, any>[] = [];
+    spStats.forEach((s) => {
+      s.items.forEach((it, idx) => {
+        detailRows.push({
+          "Nomor SP": s.formattedSp,
+          "Apotek / Client": s.apotekName,
+          "No": idx + 1,
+          "Nama Produk Akhir": it.name,
+          "Order Asli": it.originalText,
+          "Qty": it.quantity,
+          "Qty Numerik": it.numericQty,
+          "Satuan": it.unit,
+          "Sumber": it.matched ? "Database" : "Teks Asli",
+          "Kategori": it.kategori || "-",
+          "Harga Satuan (Rp)": it.harga ? Math.round(it.harga) : 0,
+          "Subtotal (Rp)": it.subtotal ? Math.round(it.subtotal) : 0,
+        });
+      });
+    });
+
+    const rankingRows = itemRankings.byQty.map((item, idx) => ({
+      "Rank Kuantitas": idx + 1,
+      "Nama Produk": item.name,
+      "Total Kuantitas": item.totalQty,
+      "Rincian Satuan": item.unitSummary || "-",
+      "Frekuensi (Jumlah SP)": item.spCount,
+      "Persentase SP (%)": item.spShare,
+      "Estimasi Nilai (Rp)": item.totalEstimated > 0 ? Math.round(item.totalEstimated) : 0,
+    }));
+
+    const wb = XLSX.utils.book_new();
+    const wsSummary = XLSX.utils.json_to_sheet(summaryRows);
+    const wsDetail = XLSX.utils.json_to_sheet(detailRows);
+    const wsRanking = XLSX.utils.json_to_sheet(rankingRows);
+    XLSX.utils.book_append_sheet(wb, wsSummary, "Ringkasan SP");
+    XLSX.utils.book_append_sheet(wb, wsDetail, "Detail Item SP");
+    XLSX.utils.book_append_sheet(wb, wsRanking, "Ranking Item");
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    XLSX.writeFile(wb, `Statistik_SP_${dateStamp}.xlsx`);
+    showToast("Laporan statistik SP berhasil diunduh!", "success");
   };
 
   const copyToClipboard = () => {
@@ -905,15 +1326,15 @@ export default function App() {
   return (
     <div className="min-h-screen bg-slate-50/50 pb-20">
       {/* Header */}
-      <header className="bg-white border-b sticky top-0 z-40 bg-opacity-80 backdrop-blur-md px-4">
-        <div className="max-w-6xl mx-auto h-16 flex items-center justify-between">
-          <div className="flex items-center gap-3">
+      <header className="bg-white border-b sticky top-0 z-40 bg-opacity-90 backdrop-blur-md px-4 sm:px-6">
+        <div className="max-w-6xl mx-auto h-16 flex items-center justify-between gap-4 sm:gap-8">
+          <div className="flex items-center gap-3 shrink-0">
             <div className="w-10 h-10 bg-brand rounded-xl flex items-center justify-center text-white shadow-lg shadow-brand/20">
               <FileSpreadsheet size={22} />
             </div>
             <div>
-              <h1 className="text-xs font-bold tracking-tight text-slate-900 leading-none">Order Apotek Pro</h1>
-              <div className="flex items-center gap-2 mt-1">
+              <h1 className="text-xs font-bold tracking-tight text-slate-900 leading-none whitespace-nowrap">Order Apotek Pro</h1>
+              <div className="hidden sm:flex items-center gap-2 mt-1">
                 <p className="text-[8px] text-slate-400 font-bold uppercase tracking-wider">Ultimate Control Panel</p>
                 {lastSaved && (
                   <span className="flex items-center gap-1 text-[7px] text-emerald-500 font-bold uppercase tracking-tighter">
@@ -924,17 +1345,59 @@ export default function App() {
               </div>
             </div>
           </div>
-          <div className="flex items-center gap-4">
-             <div className="hidden sm:flex items-center gap-2 px-2 py-1 bg-slate-100 rounded-full text-slate-500 text-[8px] font-bold uppercase tracking-wider">
-                <Database size={10} className="text-brand" />
-                {db.length} Master Items
-             </div>
+
+          {/* Primary Tab Navigation */}
+          <nav aria-label="Navigasi utama" className="flex items-center h-full gap-4 sm:gap-6">
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab("order");
+                window.scrollTo({ top: 0 });
+              }}
+              className={cn(
+                "h-full inline-flex items-center gap-2 px-1 border-b-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0",
+                activeTab === "order"
+                  ? "border-brand text-slate-900"
+                  : "border-transparent text-slate-500 hover:text-slate-900"
+              )}
+            >
+              <Clipboard size={14} className={cn(activeTab === "order" ? "text-brand" : "text-slate-400")} />
+              <span>Proses Order</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab("statistik");
+                window.scrollTo({ top: 0 });
+              }}
+              className={cn(
+                "h-full inline-flex items-center gap-2 px-1 border-b-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0",
+                activeTab === "statistik"
+                  ? "border-brand text-slate-900"
+                  : "border-transparent text-slate-500 hover:text-slate-900"
+              )}
+            >
+              <BarChart3 size={14} className={cn(activeTab === "statistik" ? "text-brand" : "text-slate-400")} />
+              <span>Statistik SP</span>
+              {spStats.length > 0 && (
+                <span className="font-mono tabular-nums text-[11px] text-slate-400">
+                  ({spStats.length})
+                </span>
+              )}
+            </button>
+          </nav>
+
+          <div className="hidden md:flex items-center gap-2 text-slate-500 text-xs font-medium tabular-nums shrink-0 whitespace-nowrap">
+            <Database size={13} className="text-brand" />
+            <span>{db.length} Master Items</span>
           </div>
         </div>
       </header>
 
-      <main className="max-w-6xl mx-auto px-4 py-8 space-y-6">
-        
+      <main className="max-w-6xl mx-auto px-4 sm:px-6 py-6 sm:py-8">
+        {activeTab === "order" ? (
+          <div className="space-y-6">
+
         {/* Top Cards */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           <div className="lg:col-span-1 space-y-6">
@@ -1415,17 +1878,613 @@ export default function App() {
                   />
                 </div>
 
-                <div className="flex items-center justify-center gap-6 text-[7px] font-bold text-slate-500 uppercase tracking-[0.2em]">
-                  <span>{items.length} Items</span>
-                  <span>•</span>
-                  <span>{new Date().toLocaleDateString()}</span>
-                  <span>•</span>
-                  <span>Generated by AI Pro</span>
+                <div className="flex flex-wrap items-center justify-between gap-3 text-[11px] font-medium text-slate-400">
+                  <div className="flex items-center gap-3">
+                    <span className="tabular-nums">{items.length} Item</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="tabular-nums">{new Date().toLocaleDateString("id-ID")}</span>
+                  </div>
+                  {currentSpStat && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveTab("statistik");
+                        window.scrollTo({ top: 0 });
+                      }}
+                      className="inline-flex items-center gap-1.5 text-emerald-400 hover:text-emerald-300 font-semibold transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <BarChart3 size={13} />
+                      <span>Lihat di Tab Statistik ({currentSpStat.formattedSp})</span>
+                    </button>
+                  )}
                 </div>
               </div>
             </motion.section>
           )}
         </AnimatePresence>
+          </div>
+        ) : (
+          /* Dedicated Statistik SP Tab */
+          <div className="space-y-6">
+            <section className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+              <div className="p-5 sm:p-6 border-b border-slate-100 flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2.5">
+                    <BarChart3 size={18} className="text-brand shrink-0" />
+                    <h2 className="text-base font-bold text-slate-900 tracking-tight">
+                      Statistik Per SP
+                    </h2>
+                  </div>
+                  <p className="text-xs text-slate-500 flex flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums">
+                    <span>{aggregateSpStats.totalSp} SP tercatat</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{aggregateSpStats.totalItems} total baris item</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{itemRankings.totalUniqueItems} produk unik</span>
+                    {aggregateSpStats.totalEstimated > 0 && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>Estimasi {formatRupiah(aggregateSpStats.totalEstimated)}</span>
+                      </>
+                    )}
+                  </p>
+                </div>
+
+                {spStats.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={exportSpStatsToExcel}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Download size={13} />
+                      <span>Export Excel</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={clearAllSpStats}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-rose-50 text-slate-600 hover:text-rose-600 border border-slate-200 hover:border-rose-200 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Trash2 size={13} />
+                      <span>Reset</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {spStats.length === 0 ? (
+                <div className="py-16 px-6 text-center space-y-3">
+                  <BarChart3 size={32} className="mx-auto text-slate-300" />
+                  <div className="space-y-1">
+                    <h3 className="text-sm font-semibold text-slate-800">Belum Ada Statistik SP</h3>
+                    <p className="text-xs text-slate-500 max-w-md mx-auto leading-relaxed">
+                      Setiap kali Anda menekan tombol Generate Final Result di tab Proses Order, statistik lengkap dan ranking item akan tersimpan otomatis di sini.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("order")}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Clipboard size={13} />
+                    <span>Buka Proses Order</span>
+                  </button>
+                </div>
+              ) : (
+                <div>
+                  {/* Latest Generated SP Banner */}
+                  {currentSpStat && (
+                    <div className="px-5 sm:px-6 py-3.5 bg-emerald-50/70 border-b border-emerald-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="text-xs text-emerald-900">
+                        <span className="font-semibold">SP Terbaru: </span>
+                        <span className="font-mono font-bold tabular-nums">{currentSpStat.formattedSp}</span>
+                        <span aria-hidden="true" className="mx-1.5 text-emerald-400">·</span>
+                        <span className="font-medium">{currentSpStat.apotekName}</span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs font-mono tabular-nums text-emerald-950">
+                        <span>
+                          <span className="font-sans text-emerald-700 mr-1">Cocok DB:</span>
+                          <strong>{currentSpStat.matchedCount}/{currentSpStat.totalItems} ({currentSpStat.matchRate}%)</strong>
+                        </span>
+                        <span>
+                          <span className="font-sans text-emerald-700 mr-1">Qty:</span>
+                          <strong>{formatQtyValue(currentSpStat.totalQty)} unit</strong>
+                        </span>
+                        {currentSpStat.pricedItemsCount > 0 && (
+                          <span>
+                            <span className="font-sans text-emerald-700 mr-1">Estimasi:</span>
+                            <strong>{formatRupiah(currentSpStat.estimatedTotal)}</strong>
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Summary Metrics Strip */}
+                  <div className="grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-slate-100 bg-slate-50/40">
+                    <div className="p-4 sm:px-6">
+                      <p className="text-xs font-medium text-slate-500">Total SP Dibuat</p>
+                      <p className="text-xl font-bold font-mono tabular-nums text-slate-900 mt-1">
+                        {aggregateSpStats.totalSp}
+                      </p>
+                      <p className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                        SP terakhir: {spStats[0]?.formattedSp}
+                      </p>
+                    </div>
+                    <div className="p-4 sm:px-6">
+                      <p className="text-xs font-medium text-slate-500">Total Jenis Item</p>
+                      <p className="text-xl font-bold font-mono tabular-nums text-slate-900 mt-1">
+                        {aggregateSpStats.totalItems}
+                      </p>
+                      <p className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                        {aggregateSpStats.totalMatched} cocok DB · {aggregateSpStats.totalItems - aggregateSpStats.totalMatched} teks asli
+                      </p>
+                    </div>
+                    <div className="p-4 sm:px-6">
+                      <p className="text-xs font-medium text-slate-500">Total Kuantitas</p>
+                      <p className="text-xl font-bold font-mono tabular-nums text-slate-900 mt-1">
+                        {formatQtyValue(aggregateSpStats.totalQty)}
+                      </p>
+                      <p className="text-[11px] text-slate-500 mt-0.5 truncate tabular-nums">
+                        {aggregateSpStats.topUnits.length > 0
+                          ? aggregateSpStats.topUnits.map(([u, q]) => `${formatQtyValue(q)} ${u}`).join(" · ")
+                          : "-"}
+                      </p>
+                    </div>
+                    <div className="p-4 sm:px-6">
+                      <p className="text-xs font-medium text-slate-500">
+                        {aggregateSpStats.totalEstimated > 0 ? "Total Estimasi Nilai" : "Rata-rata Akurasi DB"}
+                      </p>
+                      <p className="text-xl font-bold font-mono tabular-nums text-emerald-700 mt-1">
+                        {aggregateSpStats.totalEstimated > 0
+                          ? formatRupiah(aggregateSpStats.totalEstimated)
+                          : `${aggregateSpStats.avgMatchRate}%`}
+                      </p>
+                      <p className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                        Akurasi rata-rata: {aggregateSpStats.avgMatchRate}%
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </section>
+
+            {/* Item Rankings Section (Most Ordered by Qty & Most Frequently Ordered) */}
+            {spStats.length > 0 && itemRankings.totalUniqueItems > 0 && (
+              <section className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+                <div className="px-5 sm:px-6 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900 tracking-tight">
+                      Ranking Item Order
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                      Akumulasi dari {aggregateSpStats.totalSp} SP · {itemRankings.totalUniqueItems} produk tercatat
+                    </p>
+                  </div>
+                  {itemRankings.totalUniqueItems > 5 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllRankings((prev) => !prev)}
+                      className="px-3 py-1.5 text-xs font-semibold text-slate-700 hover:text-slate-900 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                    >
+                      {showAllRankings
+                        ? "Tampilkan 5 teratas"
+                        : `Lihat semua (${itemRankings.totalUniqueItems})`}
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-slate-100">
+                  {/* Column 1: Most Ordered by Quantity */}
+                  <div className="min-w-0">
+                    <div className="px-5 sm:px-6 py-3 bg-slate-50/60 border-b border-slate-100 flex items-baseline justify-between gap-2">
+                      <h4 className="text-xs font-bold text-slate-800">
+                        Item Paling Banyak Dipesan
+                      </h4>
+                      <span className="text-[11px] text-slate-500 shrink-0">
+                        Berdasarkan total kuantitas
+                      </span>
+                    </div>
+                    <div className="divide-y divide-slate-100">
+                      {(showAllRankings ? itemRankings.byQty : itemRankings.byQty.slice(0, 5)).map((item, idx) => {
+                        const maxQty = itemRankings.byQty[0]?.totalQty || 1;
+                        const pct = maxQty > 0 ? Math.max(4, Math.round((item.totalQty / maxQty) * 100)) : 0;
+
+                        return (
+                          <div key={item.key} className="px-5 sm:px-6 py-3 hover:bg-slate-50/50 transition-colors">
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="flex items-baseline gap-2.5 min-w-0">
+                                <span
+                                  className={cn(
+                                    "font-mono tabular-nums text-xs font-bold w-5 shrink-0",
+                                    idx === 0 ? "text-brand" : "text-slate-400"
+                                  )}
+                                >
+                                  #{idx + 1}
+                                </span>
+                                <div className="min-w-0">
+                                  <div className="text-xs font-semibold text-slate-900 truncate" title={item.name}>
+                                    {item.name}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 mt-0.5 truncate tabular-nums">
+                                    <span>{item.unitSummary || "-"}</span>
+                                    <span aria-hidden="true" className="mx-1.5">·</span>
+                                    <span>{item.spCount} SP</span>
+                                    {item.totalEstimated > 0 && (
+                                      <>
+                                        <span aria-hidden="true" className="mx-1.5">·</span>
+                                        <span>{formatRupiah(item.totalEstimated)}</span>
+                                      </>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+                              <div className="text-right shrink-0">
+                                <div className="font-mono font-bold tabular-nums text-xs text-slate-900">
+                                  {formatQtyValue(item.totalQty)}
+                                </div>
+                                <div className="text-[10px] text-slate-400">total qty</div>
+                              </div>
+                            </div>
+                            <div className="mt-2 pl-7">
+                              <div className="h-1.5 w-full bg-slate-100 rounded-full overflow-hidden">
+                                <div
+                                  className={cn(
+                                    "h-full rounded-full",
+                                    idx === 0 ? "bg-brand" : "bg-slate-400"
+                                  )}
+                                  style={{ width: `${pct}%` }}
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Column 2: Most Frequently Ordered (by SP Count) */}
+                  <div className="min-w-0">
+                    <div className="px-5 sm:px-6 py-3 bg-slate-50/60 border-b border-slate-100 flex items-baseline justify-between gap-2">
+                      <h4 className="text-xs font-bold text-slate-800">
+                        Item Paling Sering Dipesan
+                      </h4>
+                      <span className="text-[11px] text-slate-500 shrink-0">
+                        Berdasarkan frekuensi SP
+                      </span>
+                    </div>
+                    <div className="divide-y divide-slate-100">
+                      {(showAllRankings ? itemRankings.byFreq : itemRankings.byFreq.slice(0, 5)).map((item, idx) => {
+                        const maxSp = itemRankings.byFreq[0]?.spCount || 1;
+                        const pct = maxSp > 0 ? Math.max(4, Math.round((item.spCount / maxSp) * 100)) : 0;
+
+                        return (
+                          <div key={item.key} className="px-5 sm:px-6 py-3 hover:bg-slate-50/50 transition-colors">
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="flex items-baseline gap-2.5 min-w-0">
+                                <span
+                                  className={cn(
+                                    "font-mono tabular-nums text-xs font-bold w-5 shrink-0",
+                                    idx === 0 ? "text-emerald-700" : "text-slate-400"
+                                  )}
+                                >
+                                  #{idx + 1}
+                                </span>
+                                <div className="min-w-0">
+                                  <div className="text-xs font-semibold text-slate-900 truncate" title={item.name}>
+                                    {item.name}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 mt-0.5 truncate tabular-nums">
+                                    <span>{item.spShare}% dari total SP</span>
+                                    <span aria-hidden="true" className="mx-1.5">·</span>
+                                    <span>Total {formatQtyValue(item.totalQty)} ({item.unitSummary || "-"})</span>
+                                  </div>
+                                </div>
+                              </div>
+                              <div className="text-right shrink-0">
+                                <div className="font-mono font-bold tabular-nums text-xs text-emerald-700">
+                                  {item.spCount} SP
+                                </div>
+                                <div className="text-[10px] text-slate-400 tabular-nums">
+                                  {item.occurrences}x baris
+                                </div>
+                              </div>
+                            </div>
+                            <div className="mt-2 pl-7">
+                              <div className="h-1.5 w-full bg-slate-100 rounded-full overflow-hidden">
+                                <div
+                                  className={cn(
+                                    "h-full rounded-full",
+                                    idx === 0 ? "bg-emerald-600" : "bg-emerald-500/60"
+                                  )}
+                                  style={{ width: `${pct}%` }}
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              </section>
+            )}
+
+            {/* Full-Width Per-SP History Table */}
+            {spStats.length > 0 && (
+              <section className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+                <div className="px-5 sm:px-6 py-4 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900 tracking-tight">
+                      Riwayat & Rincian Per SP
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                      Menampilkan {filteredSpStats.length} dari {spStats.length} SP
+                    </p>
+                  </div>
+                  <div className="relative">
+                    <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                    <input
+                      type="text"
+                      value={spStatsSearch}
+                      onChange={(e) => setSpStatsSearch(e.target.value)}
+                      placeholder="Cari No. SP, apotek, atau produk..."
+                      className="w-full sm:w-64 pl-8 pr-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-800 placeholder:text-slate-400 focus:border-brand focus:ring-2 focus:ring-brand/10 outline-none transition-colors"
+                    />
+                  </div>
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-slate-100 bg-slate-50/70 text-[11px] font-semibold text-slate-500">
+                        <th className="py-3 px-4 sm:px-6">Nomor SP</th>
+                        <th className="py-3 px-4">Apotek / Client</th>
+                        <th className="py-3 px-4 text-right">Item</th>
+                        <th className="py-3 px-4 text-right">Total Qty</th>
+                        <th className="py-3 px-4">Satuan</th>
+                        <th className="py-3 px-4">Akurasi DB</th>
+                        <th className="py-3 px-4 text-right">Estimasi</th>
+                        <th className="py-3 px-4 sm:px-6 text-right">Aksi</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 text-xs">
+                      {filteredSpStats.length === 0 ? (
+                        <tr>
+                          <td colSpan={8} className="py-10 px-6 text-center text-slate-500">
+                            Tidak ada SP yang cocok dengan pencarian "{spStatsSearch}".
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredSpStats.map((stat) => {
+                          const isExpanded = expandedSpId === stat.id;
+                          const isLatest = lastGeneratedStatId === stat.id;
+                          const unitSummary = Object.entries(stat.unitBreakdown)
+                            .sort((a, b) => Number(b[1]) - Number(a[1]))
+                            .map(([u, q]) => `${formatQtyValue(Number(q))} ${u}`)
+                            .join(" · ");
+                          const generatedDate = new Date(stat.generatedAt);
+
+                          return (
+                            <React.Fragment key={stat.id}>
+                              <tr
+                                className={cn(
+                                  "hover:bg-slate-50/70 transition-colors",
+                                  isExpanded ? "bg-slate-50/80" : isLatest && "bg-emerald-50/20"
+                                )}
+                              >
+                                <td className="py-3 px-4 sm:px-6 align-top">
+                                  <div className="flex items-baseline gap-2">
+                                    <span className="font-mono font-bold tabular-nums text-slate-900">
+                                      {stat.formattedSp}
+                                    </span>
+                                    {isLatest && (
+                                      <span className="text-[10px] font-semibold text-emerald-700">
+                                        Terbaru
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                                    {generatedDate.toLocaleDateString("id-ID", { day: "2-digit", month: "short", year: "numeric" })}
+                                    {" · "}
+                                    {generatedDate.toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" })}
+                                    {" · "}
+                                    {stat.matchingMode === "ai" ? "AI" : "Offline"}
+                                  </div>
+                                </td>
+                                <td className="py-3 px-4 align-top font-semibold text-slate-800 max-w-[200px]">
+                                  <div className="truncate">{stat.apotekName}</div>
+                                </td>
+                                <td className="py-3 px-4 align-top text-right font-mono tabular-nums text-slate-800">
+                                  <div className="font-semibold">{stat.totalItems}</div>
+                                  <div className="text-[11px] text-slate-500">
+                                    {stat.matchedCount} DB / {stat.unmatchedCount} asli
+                                  </div>
+                                </td>
+                                <td className="py-3 px-4 align-top text-right font-mono font-bold tabular-nums text-slate-900">
+                                  {formatQtyValue(stat.totalQty)}
+                                </td>
+                                <td className="py-3 px-4 align-top text-slate-600 max-w-[220px]">
+                                  <div className="truncate text-[11px] tabular-nums" title={unitSummary}>
+                                    {unitSummary || "-"}
+                                  </div>
+                                </td>
+                                <td className="py-3 px-4 align-top min-w-[120px]">
+                                  <div className="flex items-center gap-2">
+                                    <div className="flex-1 h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                                      <div
+                                        className={cn(
+                                          "h-full rounded-full",
+                                          stat.matchRate >= 80
+                                            ? "bg-emerald-600"
+                                            : stat.matchRate >= 50
+                                              ? "bg-amber-500"
+                                              : "bg-rose-500"
+                                        )}
+                                        style={{ width: `${stat.matchRate}%` }}
+                                      />
+                                    </div>
+                                    <span className="font-mono font-semibold tabular-nums text-slate-700 w-9 text-right">
+                                      {stat.matchRate}%
+                                    </span>
+                                  </div>
+                                </td>
+                                <td className="py-3 px-4 align-top text-right font-mono tabular-nums text-slate-800 whitespace-nowrap">
+                                  {stat.pricedItemsCount > 0 ? formatRupiah(stat.estimatedTotal) : "—"}
+                                </td>
+                                <td className="py-3 px-4 sm:px-6 align-top text-right">
+                                  <div className="inline-flex items-center justify-end gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => setExpandedSpId(isExpanded ? null : stat.id)}
+                                      className="px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:text-slate-900 bg-white border border-slate-200 hover:border-slate-300 rounded-md transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1"
+                                    >
+                                      <span>{isExpanded ? "Tutup" : "Detail"}</span>
+                                      <ChevronDown
+                                        size={12}
+                                        className={cn("transition-transform duration-150", isExpanded && "rotate-180")}
+                                      />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        navigator.clipboard.writeText(stat.outputText);
+                                        showToast(`Teks SP ${stat.formattedSp} disalin!`, "success");
+                                      }}
+                                      className="p-1.5 text-slate-500 hover:text-brand bg-white border border-slate-200 hover:border-brand/30 rounded-md transition-colors"
+                                      title="Salin teks SP ini"
+                                    >
+                                      <Copy size={12} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => deleteSpStat(stat.id)}
+                                      className="p-1.5 text-slate-400 hover:text-rose-600 bg-white border border-slate-200 hover:border-rose-200 rounded-md transition-colors"
+                                      title="Hapus statistik SP ini"
+                                    >
+                                      <Trash2 size={12} />
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+
+                              {isExpanded && (
+                                <tr className="bg-slate-50/60">
+                                  <td colSpan={8} className="px-4 sm:px-6 py-4 border-t border-slate-100">
+                                    <div className="space-y-4">
+                                      <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-slate-600 pb-3 border-b border-slate-200/70">
+                                        <div>
+                                          <span className="font-semibold text-slate-800">Rincian Satuan: </span>
+                                          <span className="tabular-nums">{unitSummary || "-"}</span>
+                                        </div>
+                                        {Object.keys(stat.categoryBreakdown).length > 0 && (
+                                          <div>
+                                            <span className="font-semibold text-slate-800">Kategori DB: </span>
+                                            <span className="tabular-nums">
+                                              {Object.entries(stat.categoryBreakdown)
+                                                .sort((a, b) => Number(b[1]) - Number(a[1]))
+                                                .map(([cat, count]) => `${cat} (${count})`)
+                                                .join(" · ")}
+                                            </span>
+                                          </div>
+                                        )}
+                                        {stat.pricedItemsCount > 0 && (
+                                          <div>
+                                            <span className="font-semibold text-slate-800">Item Terharga: </span>
+                                            <span className="tabular-nums">
+                                              {stat.pricedItemsCount}/{stat.totalItems} item
+                                            </span>
+                                          </div>
+                                        )}
+                                      </div>
+
+                                      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-start">
+                                        <div className="lg:col-span-2 overflow-x-auto border border-slate-200 rounded-lg bg-white">
+                                          <table className="w-full text-left border-collapse text-[11px]">
+                                            <thead>
+                                              <tr className="bg-slate-50 border-b border-slate-100 text-slate-500 font-semibold">
+                                                <th className="py-2 px-3 w-8 text-center">#</th>
+                                                <th className="py-2 px-3">Produk (Hasil Akhir)</th>
+                                                <th className="py-2 px-3 text-right">Qty</th>
+                                                <th className="py-2 px-3">Satuan</th>
+                                                <th className="py-2 px-3">Sumber</th>
+                                                <th className="py-2 px-3 text-right">Subtotal</th>
+                                              </tr>
+                                            </thead>
+                                            <tbody className="divide-y divide-slate-100">
+                                              {stat.items.map((it, idx) => (
+                                                <tr key={idx}>
+                                                  <td className="py-2 px-3 text-center font-mono tabular-nums text-slate-400">
+                                                    {idx + 1}
+                                                  </td>
+                                                  <td className="py-2 px-3">
+                                                    <div className="font-semibold text-slate-800">{it.name}</div>
+                                                    {it.originalText !== it.name && (
+                                                      <div className="text-[10px] text-slate-400 truncate max-w-[260px]">
+                                                        Asli: {it.originalText}
+                                                      </div>
+                                                    )}
+                                                  </td>
+                                                  <td className="py-2 px-3 text-right font-mono font-semibold tabular-nums text-slate-800">
+                                                    {it.quantity}
+                                                  </td>
+                                                  <td className="py-2 px-3 text-slate-600">{it.unit}</td>
+                                                  <td className="py-2 px-3">
+                                                    <span
+                                                      className={cn(
+                                                        "font-medium",
+                                                        it.matched ? "text-emerald-700" : "text-amber-700"
+                                                      )}
+                                                    >
+                                                      {it.matched ? "Database" : "Teks Asli"}
+                                                    </span>
+                                                  </td>
+                                                  <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                                                    {it.subtotal ? formatRupiah(it.subtotal) : "—"}
+                                                  </td>
+                                                </tr>
+                                              ))}
+                                            </tbody>
+                                          </table>
+                                        </div>
+
+                                        <div className="bg-slate-900 text-slate-200 rounded-lg p-3.5 border border-slate-800">
+                                          <div className="flex items-center justify-between mb-2">
+                                            <span className="text-[11px] font-semibold text-slate-300">
+                                              Teks Hasil SP
+                                            </span>
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                navigator.clipboard.writeText(stat.outputText);
+                                                showToast(`Teks SP ${stat.formattedSp} disalin!`, "success");
+                                              }}
+                                              className="inline-flex items-center gap-1 px-2 py-1 bg-slate-800 hover:bg-slate-700 text-white rounded text-[10px] font-semibold transition-colors whitespace-nowrap shrink-0"
+                                            >
+                                              <Copy size={11} />
+                                              <span>Salin</span>
+                                            </button>
+                                          </div>
+                                          <pre className="font-mono text-[10px] leading-relaxed whitespace-pre-wrap text-slate-300 max-h-56 overflow-y-auto">
+                                            {stat.outputText}
+                                          </pre>
+                                        </div>
+                                      </div>
+                                    </div>
+                                  </td>
+                                </tr>
+                              )}
+                            </React.Fragment>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            )}
+          </div>
+        )}
       </main>
 
       {/* Floating Action Menu for Help/Info */}
